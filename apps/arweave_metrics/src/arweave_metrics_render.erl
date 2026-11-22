@@ -34,8 +34,13 @@ render(Registry) ->
 %% calling process. The request shape (`path'/`standalone') lives here
 %% so both callers share it.
 reply(Registry, HeadersFun) ->
-    prometheus_http_impl:reply(#{path => true, headers => HeadersFun,
-                                 registry => Registry, standalone => false}).
+    try
+        prometheus_http_impl:reply(#{path => true, headers => HeadersFun,
+                                     registry => Registry, standalone => false})
+    catch
+        _:_ ->
+            {406, [], <<>>}
+    end.
 
 %% @doc Whether the client's Accept header negotiates to the plain-text
 %% format (rather than protobuf) — i.e. whether the cached body can
@@ -60,7 +65,9 @@ negotiate_encoding(AcceptEncoding) ->
 negotiate_format(Accept) ->
     case prometheus_http_config:format() of
         auto ->
-            accept_header:negotiate(Accept, prometheus_http_config:allowed_formats());
+            try accept_header:negotiate(Accept, prometheus_http_config:allowed_formats())
+            catch _:_ -> undefined
+            end;
         Format ->
             Format
     end.
