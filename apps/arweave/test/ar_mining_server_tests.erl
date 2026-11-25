@@ -138,6 +138,14 @@ vdf_session_test_() ->
         ]
     }.
 
+worker_restart_test_() ->
+    {foreach, fun setup_vdf_session/0, fun cleanup_vdf_session/1,
+        [
+            ar_test_node:test_with_all_nodes_mocked([mock_compute_h0()],
+                fun test_restarted_worker_mines/0, 120)
+        ]
+    }.
+
 %% ------------------------------------------------------------------------------------------------
 %% chunk_cache_size_test_
 %% ------------------------------------------------------------------------------------------------
@@ -370,6 +378,37 @@ test_vdf_session_known_session_keeps_set() ->
 
 
 %% ------------------------------------------------------------------------------------------------
+%% worker_restart_test_
+%% ------------------------------------------------------------------------------------------------
+
+%% @doc A worker restarted by its supervisor keeps mining: it needs the cache
+%% limit to reserve space for a step and the active sessions to accept it.
+test_restarted_worker_mines() ->
+    Session = {<<"seed_a">>, 9, 1000},
+    ok = start_mining(),
+    %% Every step is mined twice, once per stored partition (1 and 2).
+    send_vdf_step(Session, 1),
+    ok = ar_test_await:until(step_1_mined,
+        fun() -> lists:sort(h0_steps()) == [1, 1] end),
+
+    Worker = ar_mining_worker:name(1, 0),
+    OldPid = whereis(Worker),
+    exit(OldPid, kill),
+    ok = ar_test_await:until(worker_restarted,
+        fun() ->
+            Pid = whereis(Worker),
+            is_pid(Pid) andalso Pid /= OldPid
+        end),
+    %% The worker asks for its settings while it starts. A call to it returns
+    %% once it has started, and send_vdf_step/2 then reaches the mining server
+    %% after that request.
+    _ = sys:get_state(Worker),
+
+    send_vdf_step(Session, 2),
+    ok = ar_test_await:until(step_2_mined,
+        fun() -> lists:sort(h0_steps()) == [1, 1, 2, 2] end).
+
+%% ------------------------------------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------------------------------------
 do_test_chunk_cache_size_with_mocks(H1s, H2s, RecallRange2s, FirstChunks) ->
@@ -502,6 +541,19 @@ mock_add_task() ->
             ets:insert(add_task, {Worker, TaskType, Candidate#mining_candidate.step_number})
         end
     }.
+
+%% @doc Record the step instead of computing H0. The space a worker reserved
+%% for the step stays reserved.
+mock_compute_h0() ->
+    {
+        ar_mining_hash, compute_h0,
+        fun(Worker, Candidate) ->
+            ets:insert(add_task, {Worker, compute_h0, Candidate#mining_candidate.step_number})
+        end
+    }.
+
+h0_steps() ->
+    [Step || {_Worker, compute_h0, Step} <- ets:tab2list(add_task)].
 
 mock_get_current_sesssion() ->
     {

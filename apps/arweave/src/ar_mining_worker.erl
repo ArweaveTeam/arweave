@@ -143,6 +143,9 @@ init({Partition, PackingDifficulty}) ->
                 is_pool_client = ar_pool:is_client(),
                 packing_difficulty = PackingDifficulty
                },
+    %% The mining server sends its settings only when they change. A worker
+    %% restarted by the supervisor has to ask for them.
+    ar_mining_server:configure_worker(Name),
     gen_server:cast(self(), ?MSG_HANDLE_TASK),
     gen_server:cast(self(), ?MSG_CHECK_WORKER_STATUS),
     gen_server:cast(self(), ?MSG_REPORT_CHUNK_CACHE_METRICS),
