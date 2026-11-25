@@ -72,10 +72,17 @@ handle_call(Msg, From, State) ->
     ?LOG_WARNING([{process, ?MODULE}, {received, Msg}, {from, From}]),
     {noreply, State}.
 
-handle_cast(apply_protocol_opts, State) ->
+handle_cast({apply_protocol_opt, Name, Value}, State) ->
     case listener_started() of
         false -> ok;
-        true -> ranch:set_protocol_options(?HTTP_IFACE_LISTENER, build_protocol_opts())
+        true ->
+            %% cowboy:start_clear/3 added these to the options it was given.
+            Started = maps:with([connection_type, dynamic_buffer],
+                ranch:get_protocol_options(?HTTP_IFACE_LISTENER)),
+            %% The configuration may not hold the new value yet.
+            Options = (build_protocol_opts())#{ Name => Value },
+            ranch:set_protocol_options(?HTTP_IFACE_LISTENER,
+                maps:merge(Started, Options))
     end,
     {noreply, State};
 handle_cast(Msg, State) ->
@@ -163,13 +170,11 @@ set_max_connections(V) ->
     end,
     ok.
 
-%% @doc Rebuild the cowboy protocol options from config and apply them to the
-%% running listener (load-safe). Applies to new connections. Casts to the server
-%% so the rebuild runs after the registry has stored the new value: the
-%% handle_set that calls this runs before the store, so reading config
-%% synchronously here would still see the old value.
-set_protocol_opt(_Key, _V) ->
-    gen_server:cast(?MODULE, apply_protocol_opts),
+%% @doc Apply the new value of a protocol option to the connections the
+%% listener accepts from now on. The caller sets the option and stores the
+%% value only when this returns, so the value travels with the message.
+set_protocol_opt([network, server, http, Name], Value) ->
+    gen_server:cast(?MODULE, {apply_protocol_opt, Name, Value}),
     ok.
 
 %% @doc Whether the cowboy/ranch listener is up. Setters are no-ops until then.
