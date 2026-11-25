@@ -11,7 +11,7 @@
          active_sessions/0, encode_sessions/1, add_pool_job/6,
          is_one_chunk_solution/1, fetch_poa_from_peers/2, log_prepare_solution_failure/5,
          get_packing_difficulty/1, get_packing_type/1, set_cache_size/1]).
--export([pause/0]).
+-export([pause/0, configure_worker/1]).
 
 -export([init/1, handle_cast/2, handle_call/3, handle_info/2, terminate/2]).
 
@@ -31,6 +31,7 @@
                 seeds                       = #{},
                 diff_pair                   = not_set,
                 chunk_cache_limit           = 0,
+                vdf_queue_limit             = 0,
                 gc_frequency_ms             = undefined,
                 gc_process_ref              = undefined,
                 merkle_rebase_threshold     = infinity,
@@ -92,6 +93,11 @@ set_height(Height) ->
 %% @doc Re-derive the mining chunk cache limits from config at runtime.
 set_cache_size(_Value) ->
     gen_server:cast(?MODULE, set_cache_size).
+
+%% @doc Send the current cache limits, sessions and difficulty to a worker
+%% that has just started.
+configure_worker(Worker) ->
+    gen_server:cast(?MODULE, {configure_worker, Worker}).
 
 %% @doc Add a pool job to the mining queue.
 add_pool_job(SessionKey, StepNumber, Output, PartitionUpperBound, Seed, PartialDiff) ->
@@ -250,6 +256,28 @@ handle_cast({set_height, Height}, State) ->
 
 handle_cast(set_cache_size, State) ->
     {noreply, update_cache_limits(State)};
+
+handle_cast({configure_worker, Worker}, State) ->
+    #state{
+       chunk_cache_limit = CacheLimit,
+       vdf_queue_limit = VDFQueueLimit,
+       active_sessions = ActiveSessions,
+       diff_pair = DiffPair
+      } = State,
+    %% A value that is not set yet reaches every worker when it is first set.
+    case CacheLimit > 0 of
+        true -> ar_mining_worker:set_cache_limits(Worker, CacheLimit, VDFQueueLimit);
+        false -> ok
+    end,
+    case sets:is_empty(ActiveSessions) of
+        true -> ok;
+        false -> ar_mining_worker:set_sessions(Worker, sets:to_list(ActiveSessions))
+    end,
+    case DiffPair of
+        not_set -> ok;
+        _ -> ar_mining_worker:set_difficulty(Worker, DiffPair)
+    end,
+    {noreply, State};
 
 handle_cast({add_pool_job, Args}, State) ->
     {SessionKey, StepNumber, Output, PartitionUpperBound, Seed, PartialDiff} = Args,
@@ -528,7 +556,8 @@ maybe_update_cache_limits(Limits, State) ->
 
     State2 = reset_gc_timer(GarbageCollectionFrequency, State),
     State2#state{
-      chunk_cache_limit = PartitionCacheLimitBytes
+      chunk_cache_limit = PartitionCacheLimitBytes,
+      vdf_queue_limit = VDFQueueLimit
      }.
 
 distribute_output(Candidate, State) ->
