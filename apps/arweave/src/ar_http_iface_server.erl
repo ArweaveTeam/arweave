@@ -68,16 +68,18 @@ label_req(Req) ->
     SplitPath = ar_http_iface_server:split_path(cowboy_req:path(Req)),
     ar_http_iface_server:label_http_path(SplitPath).
 
+handle_call({set_listener_option, Name, Value}, _From, State) ->
+    %% A Ranch failure during shutdown must reach the configuration caller
+    %% without taking the listener owner down with it.
+    Reply = try do_set_listener_option(Name, Value)
+    catch
+        Class:Reason -> {error, {Class, Reason}}
+    end,
+    {reply, Reply, State};
 handle_call(Msg, From, State) ->
     ?LOG_WARNING([{process, ?MODULE}, {received, Msg}, {from, From}]),
     {noreply, State}.
 
-handle_cast(apply_protocol_opts, State) ->
-    case listener_started() of
-        false -> ok;
-        true -> ranch:set_protocol_options(?HTTP_IFACE_LISTENER, build_protocol_opts())
-    end,
-    {noreply, State};
 handle_cast(Msg, State) ->
     ?LOG_WARNING([{process, ?MODULE}, {received, Msg}]),
     {noreply, State}.
@@ -132,8 +134,8 @@ build_transport_opts() ->
                      ]
      }.
 
-%% @doc Build the cowboy protocol options map from the current config. Shared by
-%% listener startup and the runtime protocol-opt updater.
+%% @doc Build the cowboy protocol options map the listener starts with from
+%% the current config.
 build_protocol_opts() ->
     Dispatch = cowboy_router:compile([{'_', ?HTTP_IFACE_ROUTES}]),
     ActiveN = arweave_config:get([network, server, http, active_n]),
@@ -157,29 +159,28 @@ build_protocol_opts() ->
 
 %% @doc Set the listener's max connection count at runtime (load-safe).
 set_max_connections(V) ->
-    case listener_started() of
-        false -> ok;
-        true -> ranch:set_max_connections(?HTTP_IFACE_LISTENER, V)
-    end,
-    ok.
+    set_listener_option(max_connections, V).
 
-%% @doc Rebuild the cowboy protocol options from config and apply them to the
-%% running listener (load-safe). Applies to new connections. Casts to the server
-%% so the rebuild runs after the registry has stored the new value: the
-%% handle_set that calls this runs before the store, so reading config
-%% synchronously here would still see the old value.
-set_protocol_opt(_Key, _V) ->
-    gen_server:cast(?MODULE, apply_protocol_opts),
-    ok.
+%% @doc Set one protocol option of the running listener (load-safe). The
+%% connections it accepts from now on get the value, and the other options
+%% stay as they are, those cowboy:start_clear/3 added included.
+set_protocol_opt(Name, Value) ->
+    set_listener_option(Name, Value).
 
-%% @doc Whether the cowboy/ranch listener is up. Setters are no-ops until then.
-listener_started() ->
-    try
-        _ = ranch:info(?HTTP_IFACE_LISTENER),
-        true
-    catch
-        _:_ -> false
+%% @doc Apply a committed value after the listener starts.
+set_listener_option(Name, Value) ->
+    %% The owner registers before init/1 reads the configuration. If startup
+    %% is already in progress, it handles the call when Cowboy is ready.
+    case whereis(?MODULE) of
+        undefined -> ok;
+        Pid -> gen_server:call(Pid, {set_listener_option, Name, Value})
     end.
+
+do_set_listener_option(max_connections, Value) ->
+    ranch:set_max_connections(?HTTP_IFACE_LISTENER, Value);
+do_set_listener_option(Name, Value) ->
+    Options = ranch:get_protocol_options(?HTTP_IFACE_LISTENER),
+    ranch:set_protocol_options(?HTTP_IFACE_LISTENER, Options#{Name => Value}).
 
 name_route([]) ->
     "/";

@@ -359,13 +359,12 @@ validate() ->
 group_description() ->
     <<"Tune HTTP server and client connection behavior.">>.
 
-%% @doc handle_set for the cowboy protocol options: forward to the listener,
-%% which rebuilds and applies the full protocol opts to new connections.
-handle_set_protocol_opt(K, V, _S, _A) ->
-    ok = ?DEP(http_server):set_protocol_opt(K, V),
-    {store, V}.
+%% @doc handle_set for the cowboy protocol options: once the value is
+%% stored, the listener applies it to new connections.
+handle_set_protocol_opt([network, server, http, Name], V, _S, _A) ->
+    {store, V, fun() -> ok = ?DEP(http_server):set_protocol_opt(Name, V) end}.
 
-%% @doc handle_set for the listener's max-connections cap.
+%% @doc handle_set for the listener's max-connections cap, which the
+%% listener takes once the value is stored.
 handle_set_max_connections(_K, V, _S, _A) ->
-    ok = ?DEP(http_server):set_max_connections(V),
-    {store, V}.
+    {store, V, fun() -> ok = ?DEP(http_server):set_max_connections(V) end}.

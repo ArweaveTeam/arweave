@@ -522,7 +522,10 @@ do_set_parameter(Option, Value, Spec, Bindings) ->
     end.
 
 %% Run the `handle_set` callback when one is defined; otherwise fall
-%% through to the plain-store branch below.
+%% through to the plain-store branch below. A callback that changes
+%% something outside the store returns `{store, NewValue, OnStored}`:
+%% `OnStored` runs once the value is validated and stored, so a set the
+%% validators reject changes nothing.
 do_set_value(Option, Value, Spec = #{ set := Set }, Bindings) ->
     Default = maps:get(default, Spec, undefined),
     OldValue = arweave_config_store:get(Option, Default),
@@ -543,6 +546,20 @@ do_set_value(Option, Value, Spec = #{ set := Set }, Bindings) ->
         {store, NewValue} ->
             do_set_store_with_validation(
                 Option, NewValue, OldValue, Spec);
+        {store, NewValue, OnStored} when is_function(OnStored, 0) ->
+            case do_set_store_with_validation(
+                    Option, NewValue, OldValue, Spec) of
+                {ok, _} = Stored ->
+                    try
+                        OnStored(),
+                        Stored
+                    catch
+                        E:R ->
+                            {error, {E, R}}
+                    end;
+                Else ->
+                    Else
+            end;
         {error, _} = Err ->
             %% Surface a callback rejection (e.g. bad_mining_address)
             %% without crashing the gen_server.
