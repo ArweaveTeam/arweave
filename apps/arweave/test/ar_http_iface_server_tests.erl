@@ -7,8 +7,12 @@
 runtime_listener_option_test_() ->
     {timeout, 120, {setup, fun ar_test_node:start/0, fun(_) -> ok end, [
         {timeout, 60, fun test_stored_change_reaches_the_listener/0},
-        {timeout, 60, fun test_rejected_change_stays_out_of_the_listener/0}
+        {timeout, 60, fun test_rejected_change_stays_out_of_the_listener/0},
+        {timeout, 60, fun test_update_with_busy_connection_supervisor/0}
     ]}}.
+
+update_during_listener_startup_test_() ->
+    {timeout, 120, fun test_update_during_listener_startup/0}.
 
 test_stored_change_reaches_the_listener() ->
     %% The server adds two options of its own to those of the node when
@@ -50,3 +54,48 @@ test_rejected_change_stays_out_of_the_listener() ->
     ?assertEqual(Connections, arweave_config:get(ConnectionsKey)),
     ?assertEqual(Options, ranch:get_protocol_options(?HTTP_LISTENER)),
     ?assertEqual(Connections, ranch:get_max_connections(?HTTP_LISTENER)).
+
+test_update_with_busy_connection_supervisor() ->
+    Key = [network, server, http, max_connections],
+    Before = arweave_config:get(Key),
+    Sup = ranch_server:get_connections_sup(?HTTP_LISTENER),
+    ok = sys:suspend(Sup),
+    try
+        ?assertEqual(ok, arweave_config:set(Key, Before + 1)),
+        ?assertEqual(Before + 1, ranch:get_max_connections(?HTTP_LISTENER))
+    after
+        ok = sys:resume(Sup),
+        ok = arweave_config:set(Key, Before)
+    end.
+
+test_update_during_listener_startup() ->
+    Key = [network, server, http, idle_timeout],
+    Test = self(),
+    Start = fun
+        (?HTTP_LISTENER, Transport, #{idle_timeout := Before} = Options) ->
+            %% The startup options have been read. Commit a different timeout
+            %% before Ranch registers the listener.
+            spawn(fun() ->
+                Result = arweave_config:set(Key, Before + 1),
+                Test ! {timeout_update, Before, Result}
+            end),
+            ok = ar_test_await:until(timeout_stored, fun() ->
+                arweave_config:get(Key) == Before + 1
+            end),
+            meck:passthrough([?HTTP_LISTENER, Transport, Options]);
+        (Ref, Transport, Options) ->
+            meck:passthrough([Ref, Transport, Options])
+    end,
+    ar_test_util:run_with_mocked([{cowboy, start_clear, Start}], fun() ->
+        ar_test_node:start(),
+        receive
+            {timeout_update, Before, Result} ->
+                try
+                    ?assertEqual(ok, Result),
+                    Options = ranch:get_protocol_options(?HTTP_LISTENER),
+                    ?assertEqual(Before + 1, maps:get(idle_timeout, Options))
+                after
+                    ok = arweave_config:set(Key, Before)
+                end
+        end
+    end).

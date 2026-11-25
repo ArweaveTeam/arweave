@@ -68,6 +68,14 @@ label_req(Req) ->
     SplitPath = ar_http_iface_server:split_path(cowboy_req:path(Req)),
     ar_http_iface_server:label_http_path(SplitPath).
 
+handle_call({set_listener_option, Name, Value}, _From, State) ->
+    %% A Ranch failure during shutdown must reach the configuration caller
+    %% without taking the listener owner down with it.
+    Reply = try do_set_listener_option(Name, Value)
+    catch
+        Class:Reason -> {error, {Class, Reason}}
+    end,
+    {reply, Reply, State};
 handle_call(Msg, From, State) ->
     ?LOG_WARNING([{process, ?MODULE}, {received, Msg}, {from, From}]),
     {noreply, State}.
@@ -151,34 +159,28 @@ build_protocol_opts() ->
 
 %% @doc Set the listener's max connection count at runtime (load-safe).
 set_max_connections(V) ->
-    case listener_started() of
-        false -> ok;
-        true -> ranch:set_max_connections(?HTTP_IFACE_LISTENER, V)
-    end,
-    ok.
+    set_listener_option(max_connections, V).
 
 %% @doc Set one protocol option of the running listener (load-safe). The
 %% connections it accepts from now on get the value, and the other options
 %% stay as they are, those cowboy:start_clear/3 added included.
 set_protocol_opt(Name, Value) ->
-    case listener_started() of
-        false ->
-            ok;
-        true ->
-            Options = ranch:get_protocol_options(?HTTP_IFACE_LISTENER),
-            ranch:set_protocol_options(?HTTP_IFACE_LISTENER,
-                Options#{ Name => Value })
-    end,
-    ok.
+    set_listener_option(Name, Value).
 
-%% @doc Whether the cowboy/ranch listener is up. Setters are no-ops until then.
-listener_started() ->
-    try
-        _ = ranch:info(?HTTP_IFACE_LISTENER),
-        true
-    catch
-        _:_ -> false
+%% @doc Apply a committed value after the listener starts.
+set_listener_option(Name, Value) ->
+    %% The owner registers before init/1 reads the configuration. If startup
+    %% is already in progress, it handles the call when Cowboy is ready.
+    case whereis(?MODULE) of
+        undefined -> ok;
+        Pid -> gen_server:call(Pid, {set_listener_option, Name, Value})
     end.
+
+do_set_listener_option(max_connections, Value) ->
+    ranch:set_max_connections(?HTTP_IFACE_LISTENER, Value);
+do_set_listener_option(Name, Value) ->
+    Options = ranch:get_protocol_options(?HTTP_IFACE_LISTENER),
+    ranch:set_protocol_options(?HTTP_IFACE_LISTENER, Options#{Name => Value}).
 
 name_route([]) ->
     "/";
