@@ -72,19 +72,6 @@ handle_call(Msg, From, State) ->
     ?LOG_WARNING([{process, ?MODULE}, {received, Msg}, {from, From}]),
     {noreply, State}.
 
-handle_cast({apply_protocol_opt, Name, Value}, State) ->
-    case listener_started() of
-        false -> ok;
-        true ->
-            %% cowboy:start_clear/3 added these to the options it was given.
-            Started = maps:with([connection_type, dynamic_buffer],
-                ranch:get_protocol_options(?HTTP_IFACE_LISTENER)),
-            %% The configuration may not hold the new value yet.
-            Options = (build_protocol_opts())#{ Name => Value },
-            ranch:set_protocol_options(?HTTP_IFACE_LISTENER,
-                maps:merge(Started, Options))
-    end,
-    {noreply, State};
 handle_cast(Msg, State) ->
     ?LOG_WARNING([{process, ?MODULE}, {received, Msg}]),
     {noreply, State}.
@@ -139,8 +126,8 @@ build_transport_opts() ->
                      ]
      }.
 
-%% @doc Build the cowboy protocol options map from the current config. Shared by
-%% listener startup and the runtime protocol-opt updater.
+%% @doc Build the cowboy protocol options map the listener starts with from
+%% the current config.
 build_protocol_opts() ->
     Dispatch = cowboy_router:compile([{'_', ?HTTP_IFACE_ROUTES}]),
     ActiveN = arweave_config:get([network, server, http, active_n]),
@@ -170,11 +157,18 @@ set_max_connections(V) ->
     end,
     ok.
 
-%% @doc Apply the new value of a protocol option to the connections the
-%% listener accepts from now on. The caller sets the option and stores the
-%% value only when this returns, so the value travels with the message.
-set_protocol_opt([network, server, http, Name], Value) ->
-    gen_server:cast(?MODULE, {apply_protocol_opt, Name, Value}),
+%% @doc Set one protocol option of the running listener (load-safe). The
+%% connections it accepts from now on get the value, and the other options
+%% stay as they are, those cowboy:start_clear/3 added included.
+set_protocol_opt(Name, Value) ->
+    case listener_started() of
+        false ->
+            ok;
+        true ->
+            Options = ranch:get_protocol_options(?HTTP_IFACE_LISTENER),
+            ranch:set_protocol_options(?HTTP_IFACE_LISTENER,
+                Options#{ Name => Value })
+    end,
     ok.
 
 %% @doc Whether the cowboy/ranch listener is up. Setters are no-ops until then.
