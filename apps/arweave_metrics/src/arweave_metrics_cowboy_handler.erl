@@ -52,10 +52,16 @@ respond(Request) ->
 
 gen_metrics_response(Registry, Request) ->
     Accept = cowboy_req:header(<<"accept">>, Request, <<"text/plain">>),
-    AcceptEncoding = cowboy_req:header(<<"accept-encoding">>, Request, undefined),
-    case cached_response(Registry, Accept, AcceptEncoding) of
-        {ok, Headers, Body} ->
-            cowboy_req:reply(200, Headers, Body, Request);
+    AcceptEncoding = cowboy_req:header(<<"accept-encoding">>, Request),
+    maybe
+        {ok, Format} ?= arweave_metrics_render:negotiate_format(Accept),
+        {ok, Encoding} ?= arweave_metrics_render:negotiate_encoding(
+            AcceptEncoding),
+        {ok, Headers, Body} ?= cached_response(Registry, Format, Encoding),
+        cowboy_req:reply(200, Headers, Body, Request)
+    else
+        not_acceptable ->
+            cowboy_req:reply(406, ?CORS_HEADERS, <<>>, Request);
         fallback ->
             synchronous_response(Registry, Request)
     end.
@@ -63,21 +69,17 @@ gen_metrics_response(Registry, Request) ->
 %% @doc Serve the pre-rendered body when the cache has this registry and
 %% the client wants the text format in an encoding we keep ready
 %% (identity or gzip). Anything else signals `fallback'.
-cached_response(Registry, Accept, AcceptEncoding) ->
-    case arweave_metrics_cache:lookup(Registry) of
-        not_cached ->
-            fallback;
-        #{content_type := ContentType, identity := Identity, gzip := Gzip} ->
-            case arweave_metrics_render:is_text_format(Accept)
-                andalso arweave_metrics_render:negotiate_encoding(AcceptEncoding) of
-                <<"gzip">> ->
-                    {ok, response_headers(ContentType, <<"gzip">>), Gzip};
-                <<"identity">> ->
-                    {ok, response_headers(ContentType, <<"identity">>), Identity};
-                _ ->
-                    fallback
-            end
-    end.
+cached_response(Registry, prometheus_text_format, Encoding) ->
+    case {Encoding, arweave_metrics_cache:lookup(Registry)} of
+        {<<"identity">>, #{content_type := ContentType, identity := Body}} ->
+            {ok, response_headers(ContentType, Encoding), Body};
+        {<<"gzip">>, #{content_type := ContentType, gzip := Body}} ->
+            {ok, response_headers(ContentType, Encoding), Body};
+        _ ->
+            fallback
+    end;
+cached_response(_Registry, _Format, _Encoding) ->
+    fallback.
 
 %% @doc Original synchronous path: collect, format, encode and reply on
 %% the request thread. Used for anything the cache can't answer.

@@ -6,7 +6,7 @@
 %%% negotiation.
 -module(arweave_metrics_render).
 
--export([render/1, reply/2, is_text_format/1, negotiate_encoding/1]).
+-export([render/1, reply/2, negotiate_format/1, negotiate_encoding/1]).
 
 
 %% ===================================================================
@@ -37,32 +37,31 @@ reply(Registry, HeadersFun) ->
     prometheus_http_impl:reply(#{path => true, headers => HeadersFun,
                                  registry => Registry, standalone => false}).
 
-%% @doc Whether the client's Accept header negotiates to the plain-text
-%% format (rather than protobuf) — i.e. whether the cached body can
-%% answer the request.
-is_text_format(Accept) ->
-    case negotiate_format(Accept) of
-        prometheus_text_format -> true;
-        _ -> false
+%% @doc Negotiate the Accept header when the configured format is auto.
+negotiate_format(Accept) ->
+    case prometheus_http_config:format() of
+        auto ->
+            Formats = prometheus_http_config:allowed_formats(),
+            negotiate(accept_header, Accept, Formats);
+        Format ->
+            {ok, Format}
     end.
 
-%% @doc The transfer encoding to serve for an Accept-Encoding header:
-%% one of `<<"identity">>', `<<"gzip">>', `<<"deflate">>', or
-%% `undefined' if none is acceptable.
+%% @doc Prefer identity when the client omits Accept-Encoding.
 negotiate_encoding(AcceptEncoding) ->
-    accept_encoding_header:negotiate(AcceptEncoding,
-                                     [<<"identity">>, <<"gzip">>, <<"deflate">>]).
+    Encodings = [<<"identity">>, <<"gzip">>, <<"deflate">>],
+    negotiate(accept_encoding_header, AcceptEncoding, Encodings).
 
 %% ===================================================================
 %% Private functions
 %% ===================================================================
 
-negotiate_format(Accept) ->
-    case prometheus_http_config:format() of
-        auto ->
-            accept_header:negotiate(Accept, prometheus_http_config:allowed_formats());
-        Format ->
-            Format
+negotiate(Parser, Header, Alternatives) ->
+    try Parser:negotiate(Header, Alternatives) of
+        undefined -> not_acceptable;
+        Match -> {ok, Match}
+    catch
+        error:{badmatch, _} -> not_acceptable
     end.
 
 %% Header lookup for the background render: force the plain-text format
