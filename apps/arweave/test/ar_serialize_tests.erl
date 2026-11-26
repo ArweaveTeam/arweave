@@ -333,19 +333,39 @@ query_roundtrip_test() ->
     ?assertEqual({ok, Query}, ar_serialize:json_struct_to_query(QueryJSON)).
 
 data_roots_roundtrip_test() ->
+    TXRoot = crypto:strong_rand_bytes(32),
+    Limit = ?BLOCK_TX_COUNT_LIMIT,
+    Decode = fun(DataRoots) ->
+        ar_serialize:binary_to_data_roots(
+            ar_serialize:data_roots_to_binary(DataRoots))
+    end,
     %% TXRoot must be empty or 32 bytes:
-    ?assertEqual({error, invalid_input1}, ar_serialize:binary_to_data_roots({<<"a">>, 0, []})),
+    lists:foreach(
+        fun(InvalidTXRoot) ->
+            ?assertEqual({error, invalid_input1},
+                Decode({InvalidTXRoot, 0, []})),
+            ?assertEqual({error, invalid_input1},
+                Decode({InvalidTXRoot, 0, make_entries(1)}))
+        end,
+        [<<"a">>, binary:part(TXRoot, 0, 31), << TXRoot/binary, 0 >>]),
     %% The number of entries must not exceed the transaction count limit:
     ?assertEqual({error, invalid_input1},
-        ar_serialize:binary_to_data_roots({<<>>, 0, make_entries(1001)})),
-    TXRoot = crypto:strong_rand_bytes(32),
+        Decode({TXRoot, 0, make_entries(Limit + 1)})),
+    ?assertEqual({error, invalid_input1},
+        Decode({<<>>, 0, make_entries(Limit + 1)})),
+    %% The count is checked before the entries are read: this input has an
+    %% empty TXRoot, a block size of 0, the count and no entries.
+    ?assertEqual({error, invalid_input1},
+        ar_serialize:binary_to_data_roots(<< 0:8, 0:16, (Limit + 1):32 >>)),
+    ?assertEqual({error, invalid_input2},
+        ar_serialize:binary_to_data_roots(<< 0:8, 0:16, Limit:32 >>)),
     BlockSizes = [0, 1, 255, 256, 65535, 65536, 123456789],
     Cases = lists:flatten([
         {<<>>, 0, []},
         [{TXRoot, BS, []} || BS <- BlockSizes],
         [{TXRoot, BS, make_entries(1)} || BS <- BlockSizes],
         [{TXRoot, BS, make_entries(2)} || BS <- BlockSizes],
-        [{TXRoot, BS, make_entries(1000)} || BS <- BlockSizes]
+        [{TXRoot, BS, make_entries(Limit)} || BS <- BlockSizes]
     ]),
     lists:foreach(
         fun({TR, BS, Entries}) ->

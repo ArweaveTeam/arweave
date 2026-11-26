@@ -55,7 +55,16 @@ execute(Req0, Env) ->
             put(?LIMITER_PEER, {LimiterRef, PeerKey, PeerClass2}),
             Headers = arweave_limiter_http_headers:to_http_headers(Accept),
             Req = cowboy_req:set_resp_headers(Headers, Req0),
-            {ok, Req, Env}
+            %% An HTTP/2 client may send the first bytes of a body before
+            %% the request asks for any, so they are reserved before
+            %% anything else is done for the request.
+            case ar_http_req:reserve_initial_flow(Req) of
+                ok ->
+                    {ok, Req, Env};
+                exhausted ->
+                    ar_http_iface_middleware:reply_body_budget_exhausted(
+                        Req, erlang:monotonic_time(microsecond))
+            end
     end.
 
 %% @doc Charge the peer of the request served by the calling process for not

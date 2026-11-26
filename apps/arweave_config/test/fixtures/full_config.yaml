@@ -110,9 +110,13 @@ network:
       inactivity_timeout: 300001
       linger_timeout: 1001
       listener_shutdown: 5001
+      max_body_bytes_in_flight: 536870912
       max_connections: 512
       num_acceptors: 501
+      peer_body_bytes_in_flight: 33554432
+      ranked_peer_body_bytes_reserve: 134217728
       request_timeout: 5001
+      trusted_peer_body_bytes_reserve: 67108864
     socket:
       backend: inet
       backlog: 1025

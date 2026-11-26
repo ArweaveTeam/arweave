@@ -43,6 +43,7 @@ children_spec() ->
                    ar_node_worker_spec(),
                    ar_semaphores_spec(),
                    ar_blacklist_middleware_spec(),
+                   ar_http_body_budget_spec(),
                    ar_http_iface_server_spec()
                   ]).
 
@@ -70,6 +71,17 @@ ar_http_iface_server_spec() ->
      , start => {ar_http_iface_server, start_link, []}
      , type => worker
      , shutdown => ?SHUTDOWN_TCP_CONNECTION_TIMEOUT*2*1000
+     }.
+
+%%--------------------------------------------------------------------
+%% ar_http_body_budget accounts the request body bytes held by the HTTP
+%% request processes, so it starts before the HTTP server.
+%%--------------------------------------------------------------------
+ar_http_body_budget_spec() ->
+    #{ id => ar_http_body_budget
+     , start => {ar_http_body_budget, start_link, []}
+     , type => worker
+     , shutdown => ?SHUTDOWN_TIMEOUT
      }.
 
 %%--------------------------------------------------------------------

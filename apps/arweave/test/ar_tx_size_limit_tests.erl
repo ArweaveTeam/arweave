@@ -42,6 +42,9 @@ drops_v2_txs_exceeding_mempool_limit_test_() ->
 mines_format_2_txs_without_size_limit_test_() ->
     {timeout, ?TEST_NODE_TIMEOUT, fun mines_format_2_txs_without_size_limit/0}.
 
+binary_format_2_tx_body_size_limit_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT, fun binary_format_2_tx_body_size_limit/0}.
+
 mines_blocks_under_the_size_limit(B0, TXGroups) ->
     %% TXs grouped by block size are mined one group per block, each block
     %% staying under the size limit.
@@ -166,6 +169,43 @@ drops_v2_txs_exceeding_mempool_limit() ->
     {{ok, Mempool3}, Peer1} = ar_http_iface_client:get_mempool(Peer1),
     ?assertEqual([Last#tx.id] ++ [TX#tx.id || TX <- lists:sublist(TXs, 8)]
             ++ [StrippedTX#tx.id], Mempool3).
+
+%% A node relays a format 2 transaction to a trusted peer in binary together
+%% with its data. Such a transaction may carry more data than one that came
+%% in as JSON, up to the body limit, so POST /tx2 accepts a body of exactly
+%% the limit and refuses one byte more.
+binary_format_2_tx_body_size_limit() ->
+    Key = {_, Pub} = ar_wallet:new(),
+    [B0] = ar_weave:init([
+        {ar_wallet:to_address(Pub), ?AR(20), <<>>}
+    ]),
+    _ = ar_test_node:start_peer(peer1, B0),
+    %% The historical /tx2 limit includes the entire serialized envelope.
+    Limit = 15 * ?MiB,
+    Data = crypto:strong_rand_bytes(Limit),
+    Args = #{ last_tx => B0#block.indep_hash },
+    Template = ar_test_node:sign_tx(Key, Args#{ data => Data }),
+    Overhead = byte_size(ar_serialize:tx_to_binary(Template)) - Limit,
+    Sign = fun(BodySize) ->
+        ar_test_node:sign_tx(Key, Args#{
+            reward => Template#tx.reward,
+            denomination => Template#tx.denomination,
+            data => binary:part(Data, 0, BodySize - Overhead)
+        })
+    end,
+    Exact = Sign(Limit),
+    Over = Sign(Limit + 1),
+    ExactBin = ar_serialize:tx_to_binary(Exact),
+    OverBin = ar_serialize:tx_to_binary(Over),
+    ?assertEqual(Limit, byte_size(ExactBin)),
+    ?assertEqual(Limit + 1, byte_size(OverBin)),
+    Peer1 = ar_test_node:peer_ip(peer1),
+    ?assertMatch({ok, {{<<"200">>, _}, _, <<"OK">>, _, _}},
+        ar_http_iface_client:send_tx_binary(Peer1, Exact#tx.id, ExactBin)),
+    ?assertMatch({ok, {{<<"413">>, _}, _, _, _, _}},
+        ar_http_iface_client:send_tx_binary(Peer1, Over#tx.id, OverBin)),
+    {{ok, Mempool}, Peer1} = ar_http_iface_client:get_mempool(Peer1),
+    ?assertEqual([Exact#tx.id], Mempool).
 
 mines_format_2_txs_without_size_limit() ->
     Key = {_, Pub} = ar_wallet:new(),
