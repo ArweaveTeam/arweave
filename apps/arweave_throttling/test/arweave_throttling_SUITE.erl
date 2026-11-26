@@ -73,6 +73,13 @@ all() ->
         exhausted_quota_refills_after_reset_seconds,
         update_quota_cancels_reset_timer,
         update_quota_with_no_header_resets_peer,
+        changed_group_is_relearned,
+        path_moves_only_to_a_known_group,
+        transaction_paths_follow_the_peer_quota,
+        chunk_upload_keeps_its_group,
+        vdf_routes_keep_their_groups,
+        paths_under_a_route_keep_their_groups,
+        reset_does_not_wait_for_busy_group,
         crash_loses_isolated_state,
         process_limit_breached,
         local_limiter_groups_exempt_from_process_limit
@@ -505,6 +512,238 @@ update_quota_with_no_header_resets_peer(_Config) ->
     %% Peer reset.
     {ok, S4} = arweave_throttling:status(?GROUPID_GENERAL, ?PEER1),
     ?assertMatch(#{total := infinity}, S4),
+    ok.
+
+%% @doc A peer reset must not block on, or fail because of, a busy group.
+reset_does_not_wait_for_busy_group(_Config) ->
+    ok = arweave_throttling:update_quota(?PEER1, ?PATH_GENERAL,
+        headers(?GROUPID_GENERAL, 10, 9)),
+    {ok, Pid} = arweave_throttling_process:get(?GROUPID_GENERAL),
+    ok = sys:suspend(Pid),
+    {Micros, ok} = timer:tc(fun() ->
+        arweave_throttling_sup:reset_peer_in_all_groups(?PEER1)
+    end),
+    ok = sys:resume(Pid),
+    ?assert(Micros < 500000),
+    {ok, S} = arweave_throttling:status(?GROUPID_GENERAL, ?PEER1),
+    ?assertMatch(#{total := infinity}, S),
+    ok.
+
+%% A transaction posted or fetched over /tx2 and a transaction fetched over
+%% /tx/... are counted against the quota the peer reports, and a refusal is
+%% honored. POST /tx is not throttled.
+transaction_paths_follow_the_peer_quota(_Config) ->
+    ?assertEqual({error, skip},
+        arweave_throttling_path:path_to_path_key("/tx")),
+    ok = arweave_throttling:update_quota(?PEER1, "/tx",
+            headers("gossip", 10, 0)),
+    ?assertEqual(ok, arweave_throttling:throttle(?PEER1, "/tx")),
+    %% The paths below /tx/{id} have a key of their own, as the peer counts
+    %% them against another group.
+    ?assertEqual(["tx", "id"],
+        arweave_throttling_path:path_to_path_key("/tx/pending")),
+    ?assertEqual(["tx", "id", "field"],
+        arweave_throttling_path:path_to_path_key("/tx/abc/data")),
+    ?assertEqual(["tx2"], arweave_throttling_path:path_to_path_key("/tx2")),
+    ?assertEqual(["tx2"], arweave_throttling_path:path_to_path_key("/tx2/")),
+    ?assertEqual(["block", "balance"],
+        arweave_throttling_path:path_to_path_key(
+            "/block/height/1/wallet/abc/balance")),
+    ok = arweave_throttling:update_quota(?PEER1, "/tx/abc/data",
+            headers(?GROUPID_GENERAL, 20, 9)),
+    %% The quota each path is counted against, in turn.
+    lists:foreach(
+        fun({Path, Remaining}) ->
+            ok = arweave_throttling:update_quota(?PEER1, Path,
+                    headers("gossip", 10, Remaining)),
+            ?assertEqual({ok, <<"gossip">>},
+                arweave_throttling_path:path_to_group_id(?PEER1, Path)),
+            ok = wait_status("gossip", ?PEER1, fun(S) ->
+                maps:get(remaining, S) =:= Remaining
+            end),
+            ok = arweave_throttling:throttle(?PEER1, "/tx"),
+            ok = arweave_throttling:throttle(?PEER1, Path),
+            ok = wait_status("gossip", ?PEER1, fun(S) ->
+                maps:get(remaining, S) =:= Remaining - 1
+            end)
+        end,
+        [{"/tx/abc", 6}, {"/tx2/abc", 4}, {"/tx2", 8}]),
+    ?assertEqual({ok, <<"general">>},
+        arweave_throttling_path:path_to_group_id(?PEER1, "/tx/abc/data")),
+    %% The peer refuses a posted transaction: no request is left and one
+    %% comes back in a second. The next one waits for it.
+    ok = arweave_throttling:update_quota(?PEER1, "/tx2",
+            headers("gossip", 10, 0, 1, 1)),
+    ok = wait_status("gossip", ?PEER1, fun(S) ->
+        maps:get(remaining, S) =:= 0
+    end),
+    ?assert(arweave_throttling:is_throttled(?PEER1, "/tx2")),
+    Parent = self(),
+    spawn(fun() ->
+        ok = arweave_throttling:throttle(?PEER1, "/tx2"),
+        Parent ! posted
+    end),
+    ok = wait_status("gossip", ?PEER1, fun(S) ->
+        maps:get(queue_length, S) =:= 1
+    end),
+    receive
+        posted -> ok
+    after 3000 ->
+        ct:fail("the posted transaction did not go out after the reset")
+    end,
+    ok.
+
+%% A peer counts /chunk and /chunk/... against two groups, and the group of
+%% one is kept when a response for the other arrives.
+chunk_upload_keeps_its_group(_Config) ->
+    Read = "/chunk/100",
+    lists:foreach(
+        fun(Upload) ->
+            ok = arweave_throttling:update_quota(?PEER1, Upload,
+                    headers("post_chunk", 10, 3)),
+            ok = arweave_throttling:update_quota(?PEER1, Read,
+                    headers("chunk", 20, 7)),
+            ?assertEqual({ok, <<"post_chunk">>},
+                arweave_throttling_path:path_to_group_id(?PEER1, Upload)),
+            ?assertEqual({ok, <<"chunk">>},
+                arweave_throttling_path:path_to_group_id(?PEER1, Read))
+        end,
+        ["/chunk", "/chunk/", "/chunk"]),
+    ok = wait_status("post_chunk", ?PEER1, fun(S) ->
+        maps:get(remaining, S) =:= 3
+    end),
+    ok = wait_status("chunk", ?PEER1, fun(S) ->
+        maps:get(remaining, S) =:= 7
+    end),
+    ok.
+
+%% A peer that starts counting a path against another group, as an upgraded
+%% node does for the paths it moved, is throttled against the new group from
+%% its next response on.
+changed_group_is_relearned(_Config) ->
+    Path = "block2",
+    ok = arweave_throttling:update_quota(?PEER1, Path,
+            headers(?GROUPID_GENERAL, 10, 4)),
+    ?assertEqual({ok, <<"general">>},
+        arweave_throttling_path:path_to_group_id(?PEER1, Path)),
+    ok = arweave_throttling:update_quota(?PEER1, Path,
+            headers("block_gossip", 10, 9)),
+    ?assertEqual({ok, <<"block_gossip">>},
+        arweave_throttling_path:path_to_group_id(?PEER1, Path)),
+    %% The new group holds the quota of the second response, and the old one
+    %% keeps the quota of the first for the paths it still covers.
+    ok = wait_status("block_gossip", ?PEER1, fun(S) ->
+        maps:get(remaining, S) =:= 9
+    end),
+    ?assertMatch({ok, #{remaining := 4}},
+        arweave_throttling:status(?GROUPID_GENERAL, ?PEER1)),
+    %% A request for the path counts against the new group.
+    ok = arweave_throttling:throttle(?PEER1, Path),
+    ok = wait_status("block_gossip", ?PEER1, fun(S) ->
+        maps:get(remaining, S) =:= 8
+    end),
+    ?assertMatch({ok, #{remaining := 4}},
+        arweave_throttling:status(?GROUPID_GENERAL, ?PEER1)),
+    ok.
+
+%% A path moves to a group of the local limiter or to one the peer has
+%% reported before, and keeps its group on any other name.
+path_moves_only_to_a_known_group(_Config) ->
+    Path = "block2",
+    ok = arweave_throttling:update_quota(?PEER1, Path,
+            headers(?GROUPID_GENERAL, 10, 4)),
+    lists:foreach(
+        fun(N) ->
+            Name = "name_" ++ integer_to_list(N),
+            ?assertEqual(
+                {group_mismatch, <<"general">>, list_to_binary(Name)},
+                arweave_throttling:update_quota(?PEER1, Path,
+                    headers(Name, 10, 9)))
+        end,
+        lists:seq(1, 50)),
+    ?assertEqual({ok, <<"general">>},
+        arweave_throttling_path:path_to_group_id(?PEER1, Path)),
+    ?assertEqual({ok, 1},
+        arweave_throttling_distinct_group:distinct_count(?PEER1)),
+    ?assertEqual(1, arweave_throttling_sup:count_running()),
+    ?assertMatch({ok, #{remaining := 4}},
+        arweave_throttling:status(?GROUPID_GENERAL, ?PEER1)),
+
+    %% The peer reports a group of its own for another path, and the first
+    %% path may move to it then.
+    ok = arweave_throttling:update_quota(?PEER1, ?PATH_REMOTE_A,
+            headers(?GROUPID_REMOTE_A, 10, 9)),
+    ok = arweave_throttling:update_quota(?PEER1, Path,
+            headers(?GROUPID_REMOTE_A, 10, 8)),
+    ?assertEqual({ok, <<"remote_a">>},
+        arweave_throttling_path:path_to_group_id(?PEER1, Path)),
+    %% Another peer has not reported that group.
+    ok = arweave_throttling:update_quota(?PEER2, Path,
+            headers(?GROUPID_GENERAL, 10, 4)),
+    ?assertEqual({group_mismatch, <<"general">>, <<"remote_a">>},
+        arweave_throttling:update_quota(?PEER2, Path,
+            headers(?GROUPID_REMOTE_A, 10, 9))),
+    ok.
+
+vdf_routes_keep_their_groups(_Config) ->
+    %% The session and the previous session of a VDF version are in two
+    %% groups on the server. Responses for one route leave the group of
+    %% the other as it is, in whatever order they come.
+    Routes = [{"/vdf4/session", "get_vdf_session"},
+              {"/vdf4/previous_session", "get_previous_vdf_session"},
+              {"/vdf2/previous_session", "get_previous_vdf_session"},
+              {"/vdf2", "get_vdf"}],
+    lists:foreach(
+        fun({Path, GroupID}) ->
+            ok = arweave_throttling:update_quota(?PEER1, Path,
+                    headers(GroupID, 10, 9))
+        end,
+        Routes ++ lists:reverse(Routes)),
+    lists:foreach(
+        fun({Path, GroupID}) ->
+            ?assertEqual({ok, list_to_binary(GroupID)},
+                arweave_throttling_path:path_to_group_id(?PEER1, Path))
+        end,
+        Routes),
+    %% A request for one route counts against its own group.
+    ok = wait_status("get_vdf_session", ?PEER1, fun(S) ->
+        maps:get(remaining, S) =:= 9
+    end),
+    ok = arweave_throttling:throttle(?PEER1, "/vdf4/previous_session"),
+    ok = wait_status("get_previous_vdf_session", ?PEER1, fun(S) ->
+        maps:get(remaining, S) =:= 8
+    end),
+    ?assertMatch({ok, #{remaining := 9}},
+        arweave_throttling:status("get_vdf_session", ?PEER1)),
+    ok.
+
+paths_under_a_route_keep_their_groups(_Config) ->
+    %% The server has a group for each of these paths alone and counts the
+    %% paths under them against the general group. Responses for one leave
+    %% the group of the other as it is, in whatever order they come.
+    Routes = [{"/wallet_list", "wallet_list"},
+              {"/wallet_list/root", ?GROUPID_GENERAL},
+              {"/wallet_list/root/address/balance", ?GROUPID_GENERAL},
+              {"/block_index", "block_index"},
+              {"/block_index/0/10", ?GROUPID_GENERAL},
+              {"/block_index2", "block_index"},
+              {"/block_index2/0/10", ?GROUPID_GENERAL},
+              {"/hash_list", "block_index"},
+              {"/hash_list/0/10", ?GROUPID_GENERAL},
+              {"/hash_list2", "block_index"},
+              {"/hash_list2/0/10", ?GROUPID_GENERAL}],
+    lists:foreach(
+        fun({Path, GroupID}) ->
+            ok = arweave_throttling:update_quota(?PEER1, Path,
+                    headers(GroupID, 10, 9))
+        end,
+        Routes ++ lists:reverse(Routes)),
+    lists:foreach(
+        fun({Path, GroupID}) ->
+            ?assertEqual({ok, list_to_binary(GroupID)},
+                arweave_throttling_path:path_to_group_id(?PEER1, Path))
+        end,
+        Routes),
     ok.
 
 update_quota_with_too_long_header_resets_peer(_Config) ->
