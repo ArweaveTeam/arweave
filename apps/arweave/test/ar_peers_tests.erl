@@ -5,6 +5,118 @@
 -include_lib("arweave/include/ar_peers.hrl").
 -include_lib("arweave_config/include/arweave_config.hrl").
 
+-export([getaddrs/2]).
+
+%% A name that resolves to another address stops naming the old one.
+renamed_peer_address_is_retired_test() ->
+    with_resolver(fun(Resolve) ->
+        Name = "a.vdf.local:1984",
+        set_addresses("a.vdf.local", [1]),
+        ?assertEqual({ok, peer(1)}, Resolve(Name, vdf_client_peer, 0)),
+        %% The answer is cached for the next second.
+        set_addresses("a.vdf.local", [2]),
+        ?assertEqual({ok, peer(1)}, Resolve(Name, vdf_client_peer, 1)),
+        ?assert(ar_peers:is_vdf_peer(peer(1))),
+        ?assertEqual({ok, peer(2)}, Resolve(Name, vdf_client_peer, 2)),
+        ?assertNot(ar_peers:is_vdf_peer(peer(1))),
+        ?assert(ar_peers:is_vdf_peer(peer(2))),
+        %% A name that no longer resolves keeps the addresses it had.
+        erase({addresses, "a.vdf.local"}),
+        ?assertMatch({error, _}, Resolve(Name, vdf_client_peer, 4)),
+        ?assert(ar_peers:is_vdf_peer(peer(2)))
+    end).
+
+%% An address is retired when the last name of its type leaves it, whichever
+%% place it has in the answers of the names.
+shared_peer_address_is_kept_for_its_last_name_test() ->
+    with_resolver(fun(Resolve) ->
+        Type = vdf_client_peer,
+        set_addresses("a.vdf.local", [1, 2]),
+        set_addresses("b.vdf.local", [1, 3]),
+        {ok, _} = Resolve("a.vdf.local:1984", Type, 0),
+        {ok, _} = Resolve("b.vdf.local:1984", Type, 0),
+        %% The second name leaves the address that comes first in the
+        %% answer of the first name.
+        set_addresses("b.vdf.local", [3]),
+        {ok, _} = Resolve("b.vdf.local:1984", Type, 2),
+        ?assertEqual([true, true, true],
+            [ets:member(ar_peers, {Type, peer(N)}) || N <- [1, 2, 3]]),
+        set_addresses("a.vdf.local", [2]),
+        {ok, _} = Resolve("a.vdf.local:1984", Type, 4),
+        ?assertEqual([false, true, true],
+            [ets:member(ar_peers, {Type, peer(N)}) || N <- [1, 2, 3]])
+    end).
+
+%% A name of one type does not keep the address for the other type.
+peer_address_is_kept_per_type_test() ->
+    with_resolver(fun(Resolve) ->
+        set_addresses("client.vdf.local", [1]),
+        set_addresses("server.vdf.local", [1]),
+        {ok, _} = Resolve("client.vdf.local:1984", vdf_client_peer, 0),
+        {ok, _} = Resolve("server.vdf.local:1984", vdf_server_peer, 0),
+        set_addresses("server.vdf.local", [2]),
+        {ok, _} = Resolve("server.vdf.local:1984", vdf_server_peer, 2),
+        ?assertNot(ets:member(ar_peers, {vdf_server_peer, peer(1)})),
+        ?assert(ets:member(ar_peers, {vdf_server_peer, peer(2)})),
+        ?assert(ets:member(ar_peers, {vdf_client_peer, peer(1)})),
+        set_addresses("client.vdf.local", [3]),
+        {ok, _} = Resolve("client.vdf.local:1984", vdf_client_peer, 4),
+        ?assertNot(ar_peers:is_vdf_peer(peer(1))),
+        ?assert(ets:member(ar_peers, {vdf_client_peer, peer(3)}))
+    end).
+
+%% The peer names the resolver tests use.
+-define(RESOLVER_TEST_NAMES, ["a.vdf.local", "b.vdf.local",
+    "client.vdf.local", "server.vdf.local"]).
+
+%% @doc Run Fun with a function that resolves a peer name at the given second
+%% through getaddrs/2 of this module, with answers cached for one second.
+with_resolver(Fun) ->
+    OwnsTable = ets:whereis(ar_peers) == undefined,
+    case OwnsTable of
+        true -> ets:new(ar_peers, [set, public, named_table]);
+        false -> ok
+    end,
+    %% The entries the tests write, put back as they were afterwards.
+    Types = [vdf_client_peer, vdf_server_peer],
+    Keys = [{resolved_peers, Type, Name ++ ":1984"}
+            || Type <- Types, Name <- ?RESOLVER_TEST_NAMES]
+        ++ [{Type, peer(N)} || Type <- Types, N <- [1, 2, 3]],
+    Saved = lists:append([ets:lookup(ar_peers, Key) || Key <- Keys]),
+    [ets:delete(ar_peers, Key) || Key <- Keys],
+    Resolve = fun(RawPeer, Type, Now) ->
+        ar_peers:resolve_and_cache_peer(RawPeer, Type,
+            #{ module_resolve => ?MODULE, now => Now, cache_ttl => 1 })
+    end,
+    try
+        Fun(Resolve)
+    after
+        [erase({addresses, Name}) || Name <- ?RESOLVER_TEST_NAMES],
+        case OwnsTable of
+            true ->
+                ets:delete(ar_peers);
+            false ->
+                [ets:delete(ar_peers, Key) || Key <- Keys],
+                ets:insert(ar_peers, Saved)
+        end
+    end.
+
+set_addresses(Name, LastBytes) ->
+    true = lists:member(Name, ?RESOLVER_TEST_NAMES),
+    put({addresses, Name}, [{127, 0, 53, N} || N <- LastBytes]).
+
+%% @doc Return a peer of the resolver tests, at an address no test node has.
+peer(N) ->
+    {127, 0, 53, N, 1984}.
+
+%% @doc Resolve a name to the addresses the test has set for it, in place of
+%% inet:getaddrs/2.
+getaddrs(Name, inet) ->
+    case get({addresses, Name}) of
+        undefined -> {error, nxdomain};
+        Addresses -> {ok, Addresses}
+    end.
+
 inbound_headers_test_() ->
     ar_test_util:with_mocked([
         {ar_peers, add_peer, fun(Peer, Release) ->

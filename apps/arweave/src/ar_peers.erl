@@ -483,118 +483,72 @@ resolve_and_cache_peer(RawPeer, Type, Opts) ->
               cache_ttl => CacheTTL
              },
 
-                                                % first check if the peer as string (so using a name
-                                                % record) is present in ets table. If the peer is not present
-                                                % in cache, then it will be updated. Else, the timestamp needs
-                                                % to be checked.
-    case ets:lookup(?MODULE, {raw_peer, RawPeer}) of
-        [] ->
-            resolve_and_cache_peer_empty(State);
-        [{_, {CachedPeer, CachedTimestamp}}] ->
-            NewState = State#{
-                              cache_timestamp => CachedTimestamp,
-                              cache_peer => CachedPeer
-                             },
-            resolve_and_cache_peer2(CachedPeer, NewState)
+    %% Look the name up in the cache first. It is resolved when it is not
+    %% there or when the cache entry has expired.
+    case ets:lookup(?MODULE, {resolved_peers, Type, RawPeer}) of
+        [{_, {CachedPeers, CachedTimestamp}}]
+                when CachedTimestamp + CacheTTL >= Now ->
+            {ok, lists:last(CachedPeers)};
+        _ ->
+            do_resolve_and_cache_peer(State)
     end.
 
-%%--------------------------------------------------------------------
-%% @hidden
-%% @private
-%% @doc check if peer cache did not expired.
-%% @end
-%%--------------------------------------------------------------------
-resolve_and_cache_peer2(CachedPeer, State) ->
-    Now = maps:get(now, State),
-    CachedTimestamp = maps:get(cache_timestamp, State),
-    CacheTTL = maps:get(cache_ttl, State),
-
-                                                % if the peer present in cache expired, it needs to be
-                                                % refreshed, else it can be returned.
-    case CachedTimestamp + CacheTTL < Now of
-        true ->
-            resolve_and_cache_peer_refresh(CachedPeer, State);
-        false ->
-            {ok, CachedPeer}
-    end.
-
-%%--------------------------------------------------------------------
-%% @hidden
-%% @private
-%% @doc the cache expired.
-%% @end
-%%--------------------------------------------------------------------
-resolve_and_cache_peer_refresh(_CachedPeer, State) ->
+do_resolve_and_cache_peer(State) ->
     RawPeer = maps:get(raw_peer, State),
-    Opts = maps:get(opts, State, #{}),
-
-                                                % the cache entry expired, in this case, raw peer needs to be
-                                                % reparsed and checked. It will return a list of peers.
+    Opts = maps:get(opts, State),
     case arweave_config:safe_parse_peer(RawPeer, Opts) of
-        {ok, NewPeers} when is_list(NewPeers) ->
-            %% The cache entry has expired.
-            cache_update_peers(NewPeers, State);
+        {ok, [_ | _] = Peers} ->
+            cache_store_peers(Peers, State);
+        {ok, _} ->
+            {error, invalid};
         {error, Error} ->
             {error, Error}
     end.
 
-%%--------------------------------------------------------------------
-%% @hidden
-%% @private
-%% @doc No peer cached available, we need to update it.
-%% @end
-%%--------------------------------------------------------------------
-resolve_and_cache_peer_empty(State) ->
+%% @doc Store the peers the name resolves to, and retire the peers it no
+%% longer resolves to.
+cache_store_peers(Peers, State) ->
     RawPeer = maps:get(raw_peer, State),
-    case arweave_config:safe_parse_peer(RawPeer) of
-        {ok, Peers} when is_list(Peers) ->
-            cache_insert_peers(Peers, State);
-        {error, Error} ->
-            {error, Error}
+    Type = maps:get(type, State),
+    Now = maps:get(now, State),
+    Key = {resolved_peers, Type, RawPeer},
+    Previous =
+        case ets:lookup(?MODULE, Key) of
+            [{_, {PreviousPeers, _Timestamp}}] -> PreviousPeers;
+            [] -> []
+        end,
+    ets:insert(?MODULE, {Key, {Peers, Now}}),
+    lists:foreach(
+        fun(Peer) -> ets:insert(?MODULE, {{Type, Peer}, RawPeer}) end,
+        Peers),
+    lists:foreach(
+        fun(Peer) -> retire_cached_peer(Type, Peer) end,
+        Previous -- Peers),
+    [Peer] = arweave_lib_util:pick_random(Peers, 1),
+    {ok, Peer}.
+
+%% @doc Drop the peer unless a name of the same type still resolves to it.
+retire_cached_peer(Type, Peer) ->
+    Names = cached_peer_names(Type, Peer),
+    case Names of
+        [Name | _] ->
+            ets:insert(?MODULE, {{Type, Peer}, Name});
+        [] ->
+            ets:delete(?MODULE, {Type, Peer})
+    end,
+    %% Names are resolved in several processes. Repeat when the names of the
+    %% peer have changed in the meantime.
+    case cached_peer_names(Type, Peer) of
+        Names -> ok;
+        _Changed -> retire_cached_peer(Type, Peer)
     end.
 
-%%--------------------------------------------------------------------
-%% @hidden
-%% @private
-%% @doc insert peers in the cache, when the peer is a DNS containing
-%% more than one entry.
-%% @end
-%%--------------------------------------------------------------------
-cache_insert_peers(Peers, State) ->
-    cache_insert_peers(Peers, [], State).
-
-cache_insert_peers([], Buffer, _State) ->
-    [Peer] = arweave_lib_util:pick_random(Buffer, 1),
-    {ok, Peer};
-cache_insert_peers([Peer|Rest], Buffer, State) ->
-    RawPeer = maps:get(raw_peer, State),
-    Type = maps:get(type, State),
-    Now = maps:get(now, State),
-    _ = ets:insert(?MODULE, {{raw_peer, RawPeer}, {Peer, Now}}),
-    _ = ets:insert(?MODULE, {{Type, Peer}, RawPeer}),
-    cache_insert_peers(Rest, [Peer|Buffer], State).
-
-%%--------------------------------------------------------------------
-%% @hidden
-%% @private
-%% @doc Update a list of peers.
-%% @end
-%%--------------------------------------------------------------------
-cache_update_peers(Peers, State) ->
-    cache_update_peers(Peers, [], State).
-
-cache_update_peers([], Buffer, _State) ->
-    [Peer] = arweave_lib_util:pick_random(Buffer, 1),
-    {ok, Peer};
-cache_update_peers([Peer|Rest], Buffer, State) ->
-    RawPeer = maps:get(raw_peer, State),
-    CacheTimestamp = maps:get(cache_timestamp, State),
-    Type = maps:get(type, State),
-    Now = maps:get(now, State),
-    ets:delete(?MODULE, {Type, {Peer, CacheTimestamp}}),
-    ets:insert(?MODULE, {{raw_peer, RawPeer}, {Peer, Now}}),
-    ets:insert(?MODULE, {{Type, Peer}, RawPeer}),
-    cache_update_peers(Rest, [Peer|Buffer], State).
+%% @doc Return the names of the type that resolve to the peer.
+cached_peer_names(Type, Peer) ->
+    lists:sort([Name
+        || [Name, {Peers, _Timestamp}]
+            <- ets:match(?MODULE, {{resolved_peers, Type, '$1'}, '$2'}),
+            lists:member(Peer, Peers)]).
 
 %%%===================================================================
 %%% Generic server callbacks.
