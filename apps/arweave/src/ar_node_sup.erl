@@ -94,11 +94,13 @@ ar_semaphores_spec() ->
                    [{Name, Limit}
                     || {[semaphores, Name, limit], Limit} <-
                            arweave_config:get_all_with_prefix([semaphores])]),
-    [ ar_semaphore_spec(Name, N) || {Name, N} <- maps:to_list(Semaphores) ].
+    [ ar_semaphore_spec(Name, N,
+            arweave_config:get([semaphores, Name, queue_limit]))
+        || {Name, N} <- maps:to_list(Semaphores) ].
 
-ar_semaphore_spec(Name, N) ->
+ar_semaphore_spec(Name, N, QueueLimit) ->
     #{ id => Name
-     , start => {ar_semaphore, start_link, [Name, N]}
+     , start => {ar_semaphore, start_link, [Name, N, QueueLimit]}
      , type => worker
      , shutdown => ?SHUTDOWN_TIMEOUT
      }.

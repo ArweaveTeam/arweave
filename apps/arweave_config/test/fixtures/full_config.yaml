@@ -201,28 +201,40 @@ webhooks:
 semaphores:
   get_chunk:
     limit: 999
+    queue_limit: 201
   get_and_pack_chunk:
     limit: 100
+    queue_limit: 202
   get_tx_data:
     limit: 101
+    queue_limit: 203
   post_chunk:
     limit: 102
+    queue_limit: 204
   get_block_index:
     limit: 103
+    queue_limit: 205
   get_wallet_list:
     limit: 104
+    queue_limit: 206
   get_sync_record:
     limit: 105
+    queue_limit: 207
   post_tx:
     limit: 106
+    queue_limit: 208
   get_reward_history:
     limit: 107
+    queue_limit: 209
   get_tx:
     limit: 108
+    queue_limit: 210
   get_data_roots:
     limit: 109
+    queue_limit: 211
   get_ecdsa_settled:
     limit: 110
+    queue_limit: 212
 features:
   disk_logging: true
   double_check_nonce_limiter: true

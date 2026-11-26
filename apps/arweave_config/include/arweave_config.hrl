@@ -71,6 +71,13 @@
 -define(MAX_PARALLEL_GET_DATA_ROOTS_REQUESTS, 1).
 -define(MAX_PARALLEL_ECDSA_SETTLED_REQUESTS, 2).
 
+%% How many requests may wait for an endpoint semaphore at once: more than
+%% the longest queue the semaphore had on a running node within a month. The
+%% semaphores of the chunk and sync record endpoints have queues of several
+%% hundred requests.
+-define(DEFAULT_SEMAPHORE_QUEUE_LIMIT, 128).
+-define(DEFAULT_LONG_SEMAPHORE_QUEUE_LIMIT, 1000).
+
 %% The number of parallel tx validation processes.
 -define(MAX_PARALLEL_POST_TX_REQUESTS, 20).
 %% The time in seconds to wait for the available tx validation process before dropping the

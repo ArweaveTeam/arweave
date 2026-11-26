@@ -1,30 +1,56 @@
+%%% @doc A counting semaphore. A process that finds it taken waits in the
+%%% order of arrival. The semaphore is released when the process that holds
+%%% it exits.
 -module(ar_semaphore).
 -behaviour(gen_server).
 
--export([start_link/2, acquire/2, stop/1]).
+-export([start_link/2, start_link/3, acquire/2, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -include_lib("kernel/include/logger.hrl").
+
+-record(state, {
+    name,
+    %% How many more processes may take the semaphore, or infinity.
+    capacity,
+    %% How many processes may wait at once, or infinity.
+    queue_limit,
+    %% Pid => MonitorRef of the processes that hold the semaphore.
+    holders = #{},
+    %% Pid => {MonitorRef, From} of the processes that wait for it.
+    waiters = #{},
+    %% The From of the waiting processes, in the order of arrival.
+    queue = queue:new()
+}).
 
 %%%===================================================================
 %%% Public interface.
 %%%===================================================================
 
 %% @doc Open a semaphore registered with Name, with the specified
-%% Capacity.
+%% Capacity. Any number of processes may wait for it.
 start_link(Name, InitCapacity) ->
+    start_link(Name, InitCapacity, infinity).
+
+%% @doc Open a semaphore registered with Name, with the specified
+%% Capacity, that at most QueueLimit processes may wait for at once.
+start_link(Name, InitCapacity, QueueLimit) ->
     prometheus_gauge:new([
         {name, Name},
         {help, "The size of the corresponding semaphore queue."}
     ]),
-    gen_server:start_link({local, Name}, ?MODULE, [InitCapacity], []).
+    gen_server:start_link({local, Name}, ?MODULE,
+        [Name, InitCapacity, QueueLimit], []).
 
 %% @doc Acquire the semaphore, willing to wait for the provided
-%% Timeout.
+%% Timeout. Return {error, queue_full} at once when as many processes
+%% wait as the semaphore allows.
 acquire(Name, Timeout) ->
     try
         gen_server:call(Name, acquire, Timeout)
     catch
-        exit:{timeout, _} -> {error, timeout}
+        exit:{timeout, _} ->
+            gen_server:cast(Name, {cancel, self()}),
+            {error, timeout}
     end.
 
 %% @doc Close the semaphore and stop the process registered under the
@@ -36,39 +62,37 @@ stop(Name) ->
 %%% Generic server callbacks.
 %%%===================================================================
 
-init([InitCapacity]) when is_integer(InitCapacity) ->
-    {ok, {InitCapacity, #{}, queue:new()}};
-init([infinity]) ->
-    {ok, {infinity, undefined, undefined}}.
+init([Name, InitCapacity, QueueLimit]) ->
+    {ok, #state{ name = Name, capacity = InitCapacity,
+            queue_limit = QueueLimit }}.
 
-handle_call(acquire, {FromPid, FromRef}, {Capacity, WaitingPids, Queue}) when is_integer(Capacity) ->
-    case maps:is_key(FromPid, WaitingPids) of
+handle_call(acquire, _From, #state{ capacity = infinity } = State) ->
+    {reply, ok, State};
+handle_call(acquire, {Pid, _Tag} = From, State) ->
+    #state{ capacity = Capacity, queue_limit = QueueLimit, holders = Holders,
+            waiters = Waiters, queue = Queue } = State,
+    case maps:is_key(Pid, Holders) orelse maps:is_key(Pid, Waiters) of
         true ->
-            {reply, {error, process_already_waiting}, {Capacity, WaitingPids, Queue}};
+            {reply, {error, process_already_waiting}, State};
+        false when Capacity > 0 ->
+            Holders2 = Holders#{ Pid => monitor(process, Pid) },
+            {reply, ok, State#state{ capacity = Capacity - 1,
+                    holders = Holders2 }};
+        false when map_size(Waiters) >= QueueLimit ->
+            {reply, {error, queue_full}, State};
         false ->
-            case Capacity > 0 of
-                true ->
-                    monitor(process, FromPid),
-                    {reply, ok, {Capacity - 1, WaitingPids#{ FromPid => {} }, Queue}};
-                false ->
-                    Queue1 = queue:in({FromPid, FromRef}, Queue),
-                    arweave_metrics:gauge_inc(element(2, process_info(self(), registered_name))),
-                    {noreply, {Capacity, WaitingPids, Queue1}}
-            end
-    end;
-handle_call(acquire, _, {infinity, _, _} = State) ->
-    {reply, ok, State}.
+            Waiters2 = Waiters#{ Pid => {monitor(process, Pid), From} },
+            {noreply, update_gauge(State#state{ waiters = Waiters2,
+                    queue = queue:in(From, Queue) })}
+    end.
 
+handle_cast({cancel, Pid}, State) ->
+    {noreply, remove(Pid, State)};
 handle_cast(_, State) ->
     {stop, {error, handle_cast_unsupported}, State}.
 
-handle_info({'DOWN', _,  process, Pid, _}, {Capacity, WaitingPids, Queue}) ->
-    case maps:take(Pid, WaitingPids) of
-        {{}, WaitingPids1} ->
-            dequeue({Capacity + 1, WaitingPids1, Queue});
-        error ->
-            {noreply, {Capacity, WaitingPids, Queue}}
-    end.
+handle_info({'DOWN', _Ref, process, Pid, _Reason}, State) ->
+    {noreply, remove(Pid, State)}.
 
 terminate(Reason, _State) ->
     ?LOG_INFO([{module, ?MODULE},{pid, self()},{callback, terminate},{reason, Reason}]),
@@ -78,19 +102,39 @@ terminate(Reason, _State) ->
 %%% Private functions.
 %%%===================================================================
 
-dequeue({Capacity, WaitingPids, Queue}) ->
-    case Capacity > 0 of
-        false ->
-            {noreply, {Capacity, WaitingPids, Queue}};
-        true ->
-            case queue:out(Queue) of
-                {empty, Queue} ->
-                    arweave_metrics:gauge_set(element(2, process_info(self(), registered_name)), 0),
-                    {noreply, {Capacity, WaitingPids, Queue}};
-                {{value, {FromPid, FromRef}}, NewQueue} ->
-                    monitor(process, FromPid),
-                    gen_server:reply({FromPid, FromRef}, ok),
-                    arweave_metrics:gauge_dec(element(2, process_info(self(), registered_name))),
-                    {noreply, {Capacity - 1, WaitingPids#{ FromPid => {} }, NewQueue}}
-            end
+%% @doc Forget a process that exited or gave up waiting. A process that gave
+%% up may have been given the semaphore in the meantime.
+remove(Pid, State) ->
+    #state{ capacity = Capacity, holders = Holders, waiters = Waiters,
+            queue = Queue } = State,
+    case {maps:take(Pid, Holders), maps:take(Pid, Waiters)} of
+        {{MonitorRef, Holders2}, _} ->
+            demonitor(MonitorRef, [flush]),
+            grant(State#state{ capacity = Capacity + 1, holders = Holders2 });
+        {error, {{MonitorRef, From}, Waiters2}} ->
+            demonitor(MonitorRef, [flush]),
+            update_gauge(State#state{ waiters = Waiters2,
+                    queue = queue:delete(From, Queue) });
+        {error, error} ->
+            State
     end.
+
+%% @doc Give the free capacity to the processes that have waited the longest.
+grant(#state{ capacity = Capacity } = State) when Capacity > 0 ->
+    #state{ holders = Holders, waiters = Waiters, queue = Queue } = State,
+    case queue:out(Queue) of
+        {empty, _Queue} ->
+            State;
+        {{value, {Pid, _Tag} = From}, Queue2} ->
+            {{MonitorRef, From}, Waiters2} = maps:take(Pid, Waiters),
+            gen_server:reply(From, ok),
+            grant(update_gauge(State#state{ capacity = Capacity - 1,
+                    holders = Holders#{ Pid => MonitorRef },
+                    waiters = Waiters2, queue = Queue2 }))
+    end;
+grant(State) ->
+    State.
+
+update_gauge(#state{ name = Name, waiters = Waiters } = State) ->
+    arweave_metrics:gauge_set(Name, map_size(Waiters)),
+    State.
