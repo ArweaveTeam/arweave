@@ -613,6 +613,38 @@ rate_data_test() ->
     ?assertEqual(0.0138, round(ar_peers:get_peer_rating(current,
         ar_peers:get_or_init_performance(Peer1)), 4)).
 
+ranked_ips_test() ->
+    ets:delete_all_objects(ar_peers),
+    Peer = {1, 2, 3, 4, 1984},
+    StaleIP = {9, 9, 9, 9},
+    ets:insert(ar_peers, {{ranked_ip, StaleIP}, make_ref()}),
+    ar_peers:rate_fetched_data(Peer, block, 1000000, 100),
+    gen_server:cast(ar_peers, rank_peers),
+    sys:get_state(ar_peers), %% Wait for the ranking; ignore the state.
+    ?assertEqual(ranked, ar_peers:get_ip_class({1, 2, 3, 4})),
+    ?assertEqual(unranked, ar_peers:get_ip_class({1, 2, 3, 5})),
+    %% A ranking replaces the addresses of the previous one.
+    ?assertEqual(unranked, ar_peers:get_ip_class(StaleIP)).
+
+trusted_ips_test() ->
+    ets:delete_all_objects(ar_peers),
+    Peer = {5, 6, 7, 8, 1984},
+    StaleIP = {9, 9, 9, 9},
+    ets:insert(ar_peers, {{trusted_ip, StaleIP}, make_ref()}),
+    %% The trusted peer is among the best ranked peers too.
+    ar_peers:rate_fetched_data(Peer, block, 1000000, 100),
+    gen_server:cast(ar_peers, rank_peers),
+    gen_server:cast(ar_peers, {set_trusted_ips, [Peer]}),
+    sys:get_state(ar_peers), %% Wait for the casts; ignore the state.
+    ?assertEqual(trusted, ar_peers:get_ip_class({5, 6, 7, 8})),
+    ?assertEqual(unranked, ar_peers:get_ip_class({5, 6, 7, 9})),
+    %% The trusted peers replace those set before.
+    ?assertEqual(unranked, ar_peers:get_ip_class(StaleIP)),
+    %% When no trusted peer is resolved, the addresses stay.
+    gen_server:cast(ar_peers, {set_trusted_ips, []}),
+    sys:get_state(ar_peers),
+    ?assertEqual(trusted, ar_peers:get_ip_class({5, 6, 7, 8})).
+
 %% @doc Wait for the event dispatcher and peer process to handle an event.
 send_block_event(Event) ->
     ar_events:send(block, Event),

@@ -18,6 +18,8 @@
          get_peers/1,
          get_tag/2,
          get_trusted_peers/0,
+         get_ip_class/1,
+         is_vdf_peer/1,
          is_connected_peer/1,
          is_public_peer/1,
          issue_warning/3,
@@ -48,6 +50,10 @@
 -else.
 -define(RANK_PEERS_FREQUENCY_MS, 2 * 60 * 1000).
 -endif.
+
+%% The number of best ranked peers whose IP addresses may use the HTTP rate
+%% limiter slots reserved for ranked peers. Trusted peers are counted apart.
+-define(LIMITER_RANKED_PEER_COUNT, 100).
 
 %% The frequency in milliseconds of asking some peers for their peers.
 -ifdef(AR_TEST).
@@ -276,6 +282,28 @@ get_trusted_peers() ->
 get_trusted_peers() ->
     arweave_config:get([peers, trusted]).
 -endif.
+
+%% @doc Return trusted if the IP address belongs to a trusted peer, ranked if
+%% it belongs to one of the best ranked peers, and unranked otherwise.
+get_ip_class(IP) ->
+    case catch ets:member(?MODULE, {trusted_ip, IP}) of
+        true ->
+            trusted;
+        _ ->
+            case catch ets:member(?MODULE, {ranked_ip, IP}) of
+                true ->
+                    ranked;
+                _ ->
+                    unranked
+            end
+    end.
+
+%% @doc Return true if the peer is a resolved VDF client or VDF server of the
+%% node.
+is_vdf_peer(Peer) ->
+    lists:any(
+        fun(Type) -> (catch ets:member(?MODULE, {Type, Peer})) == true end,
+        [vdf_client_peer, vdf_server_peer]).
 
 %% @doc Return true if the given peer has a public IPv4 address.
 %% https://en.wikipedia.org/wiki/Reserved_IP_addresses.
@@ -608,9 +636,26 @@ handle_cast(rank_peers, State) ->
     LifetimePeers = score_peers(lifetime),
     CurrentPeers = score_peers(current),
     arweave_metrics:gauge_set(arweave_peer_count, length(LifetimePeers)),
-    set_ranked_peers(lifetime, rank_peers(LifetimePeers)),
+    RankedLifetimePeers = rank_peers(LifetimePeers),
+    set_ranked_peers(lifetime, RankedLifetimePeers),
     set_ranked_peers(current, rank_peers(CurrentPeers)),
+    set_limiter_ips(ranked_ip,
+        lists:sublist(RankedLifetimePeers, ?LIMITER_RANKED_PEER_COUNT)),
+    %% The default trusted peers are resolved by name, which may take long.
+    spawn(
+        fun() ->
+            gen_server:cast(?MODULE, {set_trusted_ips, get_trusted_peers()})
+        end
+    ),
     ar_util:cast_after(?RANK_PEERS_FREQUENCY_MS, self(), rank_peers),
+    {noreply, State};
+
+handle_cast({set_trusted_ips, []}, State) ->
+    %% There are no trusted peers or their names did not resolve. Keep the
+    %% addresses resolved earlier.
+    {noreply, State};
+handle_cast({set_trusted_ips, Peers}, State) ->
+    set_limiter_ips(trusted_ip, Peers),
     {noreply, State};
 
 handle_cast(ping_peers, State) ->
@@ -1021,6 +1066,17 @@ rank_peers(ScoredPeers) ->
 
 set_ranked_peers(Rating, Peers) ->
     ets:insert(?MODULE, {{peers, Rating}, lists:sublist(Peers, ?MAX_PEER_DISCOVERY_LIST_LEN)}).
+
+%% @doc Replace the set of IP addresses under Tag, ranked_ip or trusted_ip,
+%% read by get_ip_class/1. The new entries go in before the stale ones are
+%% removed, so an address is never missing in between.
+set_limiter_ips(Tag, Peers) ->
+    Generation = make_ref(),
+    ets:insert(?MODULE, [{{Tag, {A, B, C, D}}, Generation}
+                         || {A, B, C, D, _Port} <- Peers]),
+    ets:select_delete(?MODULE, [{{{Tag, '_'}, '$1'},
+                                 [{'=/=', '$1', {const, Generation}}],
+                                 [true]}]).
 
 check_peer(Peer) ->
     check_peer(Peer, not is_loopback_ip(Peer)).

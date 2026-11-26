@@ -21,24 +21,63 @@
 
 -behaviour(cowboy_middleware).
 
--export([execute/2]).
+-export([execute/2, charge_body_timeout/0, request_peer/0]).
+
+-ifdef(AR_TEST).
+-export([path_to_limiter_ref/1]).
+-endif.
 
 -include_lib("arweave/include/ar.hrl").
 
+%% The process dictionary key holding the limiter group, the peer key and
+%% the class of the peer of the request the process serves: trusted, ranked
+%% or unranked. A local peer counts as trusted.
+-define(LIMITER_PEER, ar_http_iface_rate_limiter_middleware_peer).
+
 execute(Req0, Env) ->
     LimiterRef = get_limiter_ref(Req0),
-    PeerKey = get_peer_key(Req0),
+    PeerKey = get_peer_key(Req0, LimiterRef),
+    PeerClass = ar_peers:get_ip_class(arweave_lib_util:peer_to_ip(PeerKey)),
 
-    case arweave_limiter:register_or_reject_call(LimiterRef, PeerKey) of
+    case arweave_limiter:register_or_reject_call(LimiterRef, PeerKey,
+            PeerClass) of
         {reject, Reason, Data} = Reject ->
             ?LOG_DEBUG([{event, rate_limiter_reject}, {reason, Reason}, {data, Data}]),
             Headers = arweave_limiter_http_headers:to_http_headers(Reject),
             Req = cowboy_req:set_resp_headers(Headers, Req0),
             {stop, reject(Req, Headers, Reason, Data)};
         Accept ->
+            PeerClass2 =
+                case LimiterRef of
+                    local_peers -> trusted;
+                    _ -> PeerClass
+                end,
+            put(?LIMITER_PEER, {LimiterRef, PeerKey, PeerClass2}),
             Headers = arweave_limiter_http_headers:to_http_headers(Accept),
             Req = cowboy_req:set_resp_headers(Headers, Req0),
             {ok, Req, Env}
+    end.
+
+%% @doc Charge the peer of the request served by the calling process for not
+%% sending the request body at the minimum rate. Cowboy reads the body in the
+%% process that ran execute/2.
+charge_body_timeout() ->
+    case get(?LIMITER_PEER) of
+        {LimiterRef, PeerKey, _PeerClass} ->
+            arweave_limiter:charge_body_timeout(LimiterRef, PeerKey);
+        undefined ->
+            ok
+    end.
+
+%% @doc Return the IP address of the peer of the request served by the calling
+%% process, and the class of the peer: trusted, ranked or unranked. A local
+%% peer counts as trusted.
+request_peer() ->
+    case get(?LIMITER_PEER) of
+        {_LimiterRef, PeerKey, PeerClass} ->
+            {arweave_lib_util:peer_to_ip(PeerKey), PeerClass};
+        undefined ->
+            {undefined, unranked}
     end.
 
 get_limiter_ref(Req) ->
@@ -55,6 +94,29 @@ get_limiter_ref(Req) ->
             Path = ar_http_iface_server:split_path(cowboy_req:path(Req)),
             path_to_limiter_ref(Path)
     end.
+
+%% @doc Return the key the limiter counts the request against: the address
+%% of the peer, or the address and port of a configured VDF client or server
+%% on a VDF route, so that such peers do not share the allowance of an
+%% address they share.
+get_peer_key(Req, LimiterRef) ->
+    case is_vdf_group(LimiterRef) of
+        true ->
+            Peer = ar_http_util:arweave_peer(Req),
+            case ar_peers:is_vdf_peer(Peer) of
+                true ->
+                    Peer;
+                false ->
+                    get_peer_key(Req)
+            end;
+        false ->
+            get_peer_key(Req)
+    end.
+
+is_vdf_group(get_vdf) -> true;
+is_vdf_group(get_vdf_session) -> true;
+is_vdf_group(get_previous_vdf_session) -> true;
+is_vdf_group(_LimiterRef) -> false.
 
 reject(Req, _Headers, error, _Data) ->
     %% On errors, we don't have reasonable data to form Polli headers
@@ -87,6 +149,9 @@ get_peer_key(Req) ->
     {A, B, C, D}.
 -endif.
 
+%% POST /chunk, with a group of its own: an upload holds a slot while its
+%% body is on its way, and chunk requests are not to wait for those.
+path_to_limiter_ref([<<"chunk">>]) -> post_chunk;
 path_to_limiter_ref([<<"chunk">> | _]) -> chunk;
 path_to_limiter_ref([<<"chunk2">> | _]) -> chunk;
 path_to_limiter_ref([<<"data_sync_record">> | _]) -> data_sync_record;
@@ -111,4 +176,19 @@ path_to_limiter_ref([<<"vdf">>, <<"previous_session">>]) -> get_previous_vdf_ses
 path_to_limiter_ref([<<"vdf2">>, <<"previous_session">>]) -> get_previous_vdf_session;
 path_to_limiter_ref([<<"vdf4">>, <<"previous_session">>]) -> get_previous_vdf_session;
 path_to_limiter_ref([<<"metrics">> | _ ])-> metrics;
+%% The client-side throttler (arweave_throttling_path) keys every path but
+%% /tx/... by its first segment, so the gossip routes below claim whole first
+%% segments, apart from /tx/....
+path_to_limiter_ref([<<"block">>, <<"height">>, _Height, <<"wallet">>, _Addr,
+        <<"balance">>]) ->
+    general;
+path_to_limiter_ref([<<"block_announcement">>]) -> block_gossip;
+path_to_limiter_ref([<<"block">> | _]) -> block_gossip;
+path_to_limiter_ref([<<"block2">> | _]) -> block_gossip;
+path_to_limiter_ref([<<"recent_hash_list">>]) -> block_gossip;
+path_to_limiter_ref([<<"tx">>]) -> gossip;
+path_to_limiter_ref([<<"tx">>, _ID]) -> gossip;
+path_to_limiter_ref([<<"tx2">> | _]) -> gossip;
+path_to_limiter_ref([<<"unconfirmed_tx">> | _]) -> gossip;
+path_to_limiter_ref([<<"unconfirmed_tx2">> | _]) -> gossip;
 path_to_limiter_ref(_) -> general.

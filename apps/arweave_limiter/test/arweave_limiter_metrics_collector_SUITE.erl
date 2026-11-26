@@ -50,6 +50,8 @@ init_per_testcase(TestCase, Config) ->
 
     arweave_config:set([limiter, ?GENERAL, number_of_workers], 10),
     arweave_config:set([limiter, ?GENERAL, concurrency_limit], 150000),
+    %% Every peer below holds 150 calls at once.
+    arweave_config:set([limiter, ?GENERAL, peer_concurrency_limit], 150),
     arweave_config:set([limiter, ?METRICS, number_of_workers], 5),
 
     ok = arweave_limiter:start(),
