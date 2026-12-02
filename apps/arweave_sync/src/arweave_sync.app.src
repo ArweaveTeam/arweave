@@ -1,6 +1,6 @@
 {application, arweave_sync, [
     {description, "Arweave network chunk synchronization"},
-    {vsn, "2.9.8"},
+    {vsn, "2.9.9-alpha1"},
     {mod, {arweave_sync, []}},
     {applications, [
         kernel,
