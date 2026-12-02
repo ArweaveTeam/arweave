@@ -31,7 +31,7 @@
          add_block_data_roots/1, reset_orphaned_data_roots_timestamps/1,
          move_index/1, column_family/1, open_index_db/3,
          process_next_chunk/2, process_chunk/4, process_chunk_offsets/5,
-         pause_scan/1, remove_recently_processed_offset/3,
+         pause_scan/1, remove_recently_processed_offset/2,
          index_db/1, old_index_db/1, record_chunks_count/0]).
 
 -ifdef(AR_TEST).
@@ -88,8 +88,9 @@
                           %% A cache of the offsets of the recently "matured" chunks. We use it to quickly
                           %% skip matured chunks when scanning the disk pool. The reason the chunk is still
                           %% in the disk pool is some of its offsets have not matured yet (the same data can be
-                          %% submitted several times).
-                          recently_processed_offsets = #{},
+                          %% submitted several times). An offset is cached once, however many copies of
+                          %% its chunk the disk pool holds.
+                          recently_processed_offsets = sets:new(),
                           %% A registry of the disk pool chunks in process consulted by different
                           %% disk pool jobs to avoid double-processing.
                           keys_in_process = sets:new(),
@@ -509,7 +510,8 @@ chunk_offsets_synced(DataRootID, ChunkOffset, TXStartOffset) ->
         {{true, _}, _StoreID} ->
             Iterator = ar_data_roots:iterator(DataRootID, TXStartOffset, ?DEFAULT_MODULE),
             chunk_offsets_synced2(ChunkOffset, Iterator);
-        false ->
+        _ ->
+            %% false, or {true, StoreID} when the record is being updated.
             false
     end.
 
@@ -524,7 +526,7 @@ chunk_offsets_synced2(ChunkOffset, Iterator) ->
             ) of
                 {{true, _}, _StoreID} ->
                     chunk_offsets_synced2(ChunkOffset, Iterator2);
-                false ->
+                _ ->
                     false
             end;
         {error, _} ->
@@ -884,7 +886,8 @@ process_immature_chunk(Iterator, AbsoluteEndOffset, Args,
         {ar_data_sync, byte},
         StoreID
     ) of
-        {true, unpacked} ->
+        Reply when Reply /= false ->
+            %% {true, unpacked}, or true when the record is being updated.
             %% Set CanRemoveFromDiskPool to false because we have encountered an
             %% offset above the disk pool threshold => we need to keep the chunk
             %% in the disk pool for now and not pack and move to the offset-based
@@ -929,10 +932,7 @@ process_mature_chunk(
     %% the next offset. If there are several suitable storage modules, send the chunk
     %% to those modules who have not have it synced yet.
     {_, _, Metadata, _} = ChunkArgs,
-    #chunk_metadata{
-        chunk_data_key = ChunkDataKey,
-        chunk_size = ChunkSize
-    } = Metadata,
+    #chunk_metadata{ chunk_size = ChunkSize } = Metadata,
     MaybeStoreIDs =
         maybe
             {store_ids, StoreIDs1} ?=
@@ -951,23 +951,26 @@ process_mature_chunk(
                     true ->
                         {next_offset, Iterator, CanRemoveFromDiskPool, ChunkArgs,
                             remove_recently_processed_offset(
-                                AbsoluteEndOffset, ChunkDataKey, DiskPool
+                                AbsoluteEndOffset, DiskPool
                             )};
                     false ->
                         {store_ids, StoreIDs1}
                 end,
             {store_ids, StoreIDs3} ?=
                 case filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs2) of
-                    [] ->
+                    {_, false} ->
+                        %% Keep the chunk and check the offset on the next scan.
+                        {next_offset, Iterator, false, ChunkArgs, DiskPool};
+                    {[], true} ->
                         {next_offset, Iterator, CanRemoveFromDiskPool, ChunkArgs,
                             remove_recently_processed_offset(
-                                AbsoluteEndOffset, ChunkDataKey, DiskPool
+                                AbsoluteEndOffset, DiskPool
                             )};
-                    FilteredStoreIDs ->
+                    {FilteredStoreIDs, true} ->
                         {store_ids, FilteredStoreIDs}
                 end,
             case
-                is_recently_processed_offset(AbsoluteEndOffset, ChunkDataKey, DiskPool) orelse
+                is_recently_processed_offset(AbsoluteEndOffset, DiskPool) orelse
                     ar_chunk_cache:is_full()
             of
                 true ->
@@ -1027,7 +1030,7 @@ read_for_storage(
                 case length(CacheRefs) =:= length(StoreIDs) of
                     true ->
                         cache_recently_processed_offset(
-                            AbsoluteEndOffset, ChunkDataKey, DiskPool
+                            AbsoluteEndOffset, DiskPool
                         );
                     false ->
                         {DiskPool, no_cache_update}
@@ -1070,20 +1073,27 @@ release_cache_refs(CacheRefs) ->
     lists:foreach(fun({_, CacheRef}) -> ar_chunk_cache:release(CacheRef) end,
         CacheRefs).
 
+%% @doc Return the stores where the offset is not recorded and whether every
+%% other store reported the packing of its record.
 filter_storage_modules_by_synced_offset(AbsoluteEndOffset, [StoreID | StoreIDs]) ->
+    {Unsynced, HasPackings} =
+        filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs),
     case arweave_storage:is_recorded(
         AbsoluteEndOffset,
         any_packing,
         {ar_data_sync, byte},
         StoreID
     ) of
-        {true, _Packing} ->
-            filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs);
         false ->
-            [StoreID | filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs)]
+            {[StoreID | Unsynced], HasPackings};
+        {true, _Packing} ->
+            {Unsynced, HasPackings};
+        _ ->
+            %% true, when the record is being updated.
+            {Unsynced, false}
     end;
 filter_storage_modules_by_synced_offset(_, []) ->
-    [].
+    {[], true}.
 
 delete_chunk(Iterator, Args, StoreID, DiskPool) ->
     {Offset, DiskPoolKey, Metadata, _} = Args,
@@ -1173,38 +1183,24 @@ get_next(StoreID, Cursor, KeysInProcess) ->
             none
     end.
 
-remove_recently_processed_offset(Offset, ChunkDataKey, DiskPool) ->
-    #disk_pool_state{ recently_processed_offsets = Map } = DiskPool,
-    case maps:get(Offset, Map, not_found) of
-        not_found ->
-            DiskPool;
-        Set ->
-            Set2 = sets:del_element(ChunkDataKey, Set),
-            Map2 =
-                case sets:is_empty(Set2) of
-                    true ->
-                        maps:remove(Offset, Map);
-                    false ->
-                        maps:put(Offset, Set2, Map)
-                end,
-            DiskPool#disk_pool_state{ recently_processed_offsets = Map2 }
-    end.
+remove_recently_processed_offset(Offset, DiskPool) ->
+    #disk_pool_state{ recently_processed_offsets = Offsets } = DiskPool,
+    DiskPool#disk_pool_state{
+      recently_processed_offsets = sets:del_element(Offset, Offsets)
+     }.
 
-is_recently_processed_offset(Offset, ChunkDataKey, DiskPool) ->
-    #disk_pool_state{ recently_processed_offsets = Map } = DiskPool,
-    Set = maps:get(Offset, Map, sets:new()),
-    sets:is_element(ChunkDataKey, Set).
+is_recently_processed_offset(Offset, DiskPool) ->
+    #disk_pool_state{ recently_processed_offsets = Offsets } = DiskPool,
+    sets:is_element(Offset, Offsets).
 
-cache_recently_processed_offset(Offset, ChunkDataKey, DiskPool) ->
-    #disk_pool_state{ recently_processed_offsets = Map } = DiskPool,
-    Set = maps:get(Offset, Map, sets:new()),
-    case sets:is_element(ChunkDataKey, Set) of
+cache_recently_processed_offset(Offset, DiskPool) ->
+    #disk_pool_state{ recently_processed_offsets = Offsets } = DiskPool,
+    case sets:is_element(Offset, Offsets) of
         false ->
             {DiskPool#disk_pool_state{
-               recently_processed_offsets =
-                   maps:put(Offset, sets:add_element(ChunkDataKey, Set), Map)
+               recently_processed_offsets = sets:add_element(Offset, Offsets)
               },
-             {cache_offset, Offset, ChunkDataKey}};
+             {cache_offset, Offset}};
         true ->
             {DiskPool, no_cache_update}
     end.
@@ -1386,8 +1382,8 @@ handle_cast({process_disk_pool_chunk_offsets, Iterator, CanRemoveFromDiskPool, A
       process_chunk_offsets(Iterator, CanRemoveFromDiskPool, Args, ?DEFAULT_MODULE, State),
       State);
 
-handle_cast({remove_recently_processed_disk_pool_offset, Offset, ChunkDataKey}, State) ->
-    {noreply, remove_recently_processed_offset(Offset, ChunkDataKey, State)};
+handle_cast({remove_recently_processed_disk_pool_offset, Offset}, State) ->
+    {noreply, remove_recently_processed_offset(Offset, State)};
 
 handle_cast(Cast, State) ->
     ?LOG_WARNING([{event, unhandled_cast}, {module, ?MODULE}, {cast, Cast}]),
@@ -1455,11 +1451,11 @@ handle_disk_pool_actions(
     gen_server:cast(?MODULE,
                     {process_disk_pool_chunk_offsets, Iterator, false, ContinueArgs}),
     case CacheHint of
-        {cache_offset, Offset, ChunkDataKey} ->
+        {cache_offset, Offset} ->
             ar_util:cast_after(
               ?CACHE_RECENTLY_PROCESSED_DISK_POOL_OFFSET_LIFETIME_MS,
               ?MODULE,
-              {remove_recently_processed_disk_pool_offset, Offset, ChunkDataKey}
+              {remove_recently_processed_disk_pool_offset, Offset}
              );
         no_cache_update ->
             ok
