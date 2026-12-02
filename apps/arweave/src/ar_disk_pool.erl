@@ -958,15 +958,15 @@ process_mature_chunk(
                 end,
             {store_ids, StoreIDs3} ?=
                 case filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs2) of
+                    {_, false} ->
+                        %% Keep the chunk and check the offset on the next scan.
+                        {next_offset, Iterator, false, ChunkArgs, DiskPool};
                     {[], true} ->
                         {next_offset, Iterator, CanRemoveFromDiskPool, ChunkArgs,
                             remove_recently_processed_offset(
                                 AbsoluteEndOffset, DiskPool
                             )};
-                    {[], false} ->
-                        %% Keep the chunk and check the offset on the next scan.
-                        {next_offset, Iterator, false, ChunkArgs, DiskPool};
-                    {FilteredStoreIDs, _} ->
+                    {FilteredStoreIDs, true} ->
                         {store_ids, FilteredStoreIDs}
                 end,
             case
