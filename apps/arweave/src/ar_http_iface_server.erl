@@ -11,7 +11,32 @@
 -export([split_path/1, label_http_path/1, label_req/1]).
 -export([set_max_connections/1, set_protocol_opt/2]).
 
+-ifdef(AR_TEST).
+-export([build_protocol_opts/0]).
+-endif.
+
 -define(HTTP_IFACE_LISTENER, ar_http_iface_listener).
+
+%% The body bytes the server takes from the socket of an HTTP/1.1 request
+%% before the request asks for its body. A request reserves the bytes of its
+%% body in the request body budget before the server lets them in (see
+%% ar_http_req), so the server takes as few as it can before that. Not 0:
+%% Cowboy only stops taking bytes when the count falls from above 0. It has
+%% no effect over HTTP/2, where a stream starts with its initial window (see
+%% ar_http_body_flow_h).
+-define(INITIAL_STREAM_FLOW_SIZE, 1).
+
+%% The bytes an HTTP/2 client may send on a stream beyond those the request
+%% let in. Cowboy adds 65,535 by default, to send fewer window updates. The
+%% node reserves what a request lets in, so it adds none.
+-define(HTTP2_STREAM_WINDOW_MARGIN_SIZE, 0).
+
+%% The largest window of an HTTP/2 stream: the largest request body.
+-define(HTTP2_MAX_STREAM_WINDOW_SIZE, ?MAX_BODY_SIZE).
+
+%% The largest window of an HTTP/2 connection, which its streams share: four
+%% of the largest bodies at once. Cowboy lets it grow to 2 GiB by default.
+-define(HTTP2_MAX_CONNECTION_WINDOW_SIZE, (4 * ?MAX_BODY_SIZE)).
 
 -include_lib("arweave/include/ar.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -145,6 +170,12 @@ build_protocol_opts() ->
     IdleTimeout = arweave_config:get([network, server, http, idle_timeout]),
     #{
       active_n => ActiveN,
+      initial_stream_flow_size => ?INITIAL_STREAM_FLOW_SIZE,
+      initial_stream_window_size =>
+          ar_http_body_flow_h:initial_flow('HTTP/2'),
+      stream_window_margin_size => ?HTTP2_STREAM_WINDOW_MARGIN_SIZE,
+      max_stream_window_size => ?HTTP2_MAX_STREAM_WINDOW_SIZE,
+      max_connection_window_size => ?HTTP2_MAX_CONNECTION_WINDOW_SIZE,
       inactivity_timeout => InactivityTimeout,
       linger_timeout => HTTPLingerTimeout,
       request_timeout => RequestTimeout,
@@ -154,7 +185,8 @@ build_protocol_opts() ->
                dispatch => Dispatch
               },
       metrics_callback => fun prometheus_cowboy2_instrumenter:observe/1,
-      stream_handlers => [cowboy_metrics_h, cowboy_stream_h]
+      stream_handlers => [cowboy_metrics_h, ar_http_body_flow_h,
+                          cowboy_stream_h]
      }.
 
 %% @doc Set the listener's max connection count at runtime (load-safe).

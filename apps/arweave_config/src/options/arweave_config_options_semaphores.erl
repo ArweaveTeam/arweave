@@ -1,10 +1,10 @@
 %%% @doc Specs for the `semaphores` option group. Options for
 %%% bounding concurrent HTTP work inside the node.
 %%%
-%%% One spec per semaphore name; each spec carries its own
-%%% compile-time default. Names are a closed set defined in
-%%% `default_limits/0' — unknown names are rejected by the registry
-%%% at set time because no spec matches.
+%%% Two specs per semaphore name, `limit' and `queue_limit'; each
+%%% spec carries its own compile-time default. Names are a closed set
+%%% defined in `default_limits/0'. Unknown names are rejected by the
+%%% registry at set time because no spec matches.
 %%%
 %%% `legacy_map/0' reconstructs the legacy `#{atom() => integer()}' map
 %%% shape via `arweave_config:get_all_with_prefix/1'.
@@ -21,7 +21,9 @@
 
 specs() ->
     [spec_for(Name, Limit) ||
-        {Name, Limit} <- maps:to_list(default_limits())].
+        {Name, Limit} <- maps:to_list(default_limits())]
+    ++ [queue_limit_spec_for(Name) ||
+        Name <- maps:keys(default_limits())].
 
 spec_for(Name, Limit) ->
     #{
@@ -32,6 +34,21 @@ spec_for(Name, Limit) ->
         short_description =>
             <<"Maximum in-flight HTTP requests for ",
               (atom_to_binary(Name))/binary, ".">>
+    }.
+
+queue_limit_spec_for(Name) ->
+    #{
+        enabled => true,
+        option_key => [semaphores, Name, queue_limit],
+        type => non_neg_integer,
+        default => default_queue_limit(Name),
+        short_description =>
+            <<"Maximum HTTP requests waiting for ",
+              (atom_to_binary(Name))/binary, ".">>,
+        long_description =>
+            <<"A request that arrives while the limit of in-flight "
+              "requests is reached waits for its turn. When this many "
+              "requests already wait, it gets a 503 at once.">>
     }.
 
 group_description() ->
@@ -65,6 +82,13 @@ default_limits() ->
         get_ecdsa_settled => ?MAX_PARALLEL_ECDSA_SETTLED_REQUESTS
     }.
 
+%% @doc Compile-time default queue limit per semaphore name.
+default_queue_limit(Name) when Name == get_chunk; Name == post_chunk;
+        Name == get_sync_record ->
+    ?DEFAULT_LONG_SEMAPHORE_QUEUE_LIMIT;
+default_queue_limit(_Name) ->
+    ?DEFAULT_SEMAPHORE_QUEUE_LIMIT.
+
 %% @doc Apply a legacy `#{Name => Limit}' map, clearing all per-name
 %% leaves first so unmentioned names revert to their compile-time
 %% default. Unknown names are silently skipped, matching the legacy
@@ -86,11 +110,12 @@ write_legacy_map(Map) when is_map(Map) ->
         end, Map),
     ok.
 
-%% @doc Reset all `[semaphores, ...]' leaves so they read their
+%% @doc Reset all `[semaphores, Name, limit]' leaves so they read their
 %% compile-time defaults. Goes through the store directly because the
 %% registry has no delete API and a legacy-map reload must roll
 %% unmentioned names back to defaults.
 clear_legacy_entries() ->
     Items = arweave_config:get_all_with_prefix([semaphores]),
-    [arweave_config_store:delete(Key) || {Key, _Value} <- Items],
+    [arweave_config_store:delete(Key)
+        || {[semaphores, _Name, limit] = Key, _Value} <- Items],
     ok.

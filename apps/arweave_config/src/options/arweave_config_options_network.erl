@@ -115,6 +115,59 @@ specs() ->
         },
         #{
             enabled => true,
+            option_key => [network, server, http, max_body_bytes_in_flight],
+            runtime => true,
+            type => pos_integer,
+            short_description =>
+                <<"Bytes of request bodies that all HTTP requests in "
+                  "flight may hold together.">>,
+            long_description =>
+                <<"A request whose body does not fit gets a 503. A complete "
+                  "body is copied once, so the memory peak is about twice "
+                  "this value. Leave unset for automatic sizing: a "
+                  "sixteenth of the system memory left after the RandomX "
+                  "datasets and the configured chunk, entropy and mining "
+                  "caches, between 256 MiB and 2 GiB.">>
+        },
+        #{
+            enabled => true,
+            option_key => [network, server, http, ranked_peer_body_bytes_reserve],
+            runtime => true,
+            type => non_neg_integer,
+            short_description =>
+                <<"Part of the in-flight request body budget that only "
+                  "ranked, trusted and local peers may use.">>,
+            long_description =>
+                <<"Leave unset for a quarter of the budget.">>
+        },
+        #{
+            enabled => true,
+            option_key =>
+                [network, server, http, trusted_peer_body_bytes_reserve],
+            runtime => true,
+            type => non_neg_integer,
+            short_description =>
+                <<"Part of the in-flight request body budget that only "
+                  "trusted and local peers may use.">>,
+            long_description =>
+                <<"Leave unset for an eighth of the budget.">>
+        },
+        #{
+            enabled => true,
+            option_key => [network, server, http, peer_body_bytes_in_flight],
+            runtime => true,
+            type => pos_integer,
+            short_description =>
+                <<"Bytes of request bodies that the HTTP requests of one "
+                  "unranked IP address may hold together.">>,
+            long_description =>
+                <<"Leave unset for automatic sizing: one 24th of what "
+                  "unranked peers may hold together, between 16 MiB and "
+                  "64 MiB. A body with a declared length counts in full "
+                  "from its start.">>
+        },
+        #{
+            enabled => true,
             option_key => [network, server, http, max_connections],
             runtime => true,
             default => ?DEFAULT_COWBOY_TCP_MAX_CONNECTIONS,

@@ -100,6 +100,105 @@ missing_txids_reported_in_block_order_test_() ->
     {timeout, ?TEST_NODE_TIMEOUT,
      fun test_missing_txids_reported_in_block_order/0}.
 
+binary_block_body_limit_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT, fun test_binary_block_body_limit/0}.
+
+test_binary_block_body_limit() ->
+    Key = ar_wallet:new(),
+    [B0] = ar_weave:init([{ar_wallet:to_address(Key), ?AR(1000), <<>>}]),
+    ar_test_node:start(B0),
+    ar_test_node:start_peer(peer1, B0),
+    with_peer_disconnected(peer1, fun() ->
+        do_test_binary_block_body_limit(Key, B0)
+    end).
+
+%% @doc Run Fun with the requests between this node and Node blocked, and
+%% leave both nodes blocked or not as they were before.
+with_peer_disconnected(Node, Fun) ->
+    IsBlocked = fun(Entries) -> Entries /= [] end,
+    WasBlocked = IsBlocked(ets:lookup(ar_http, block_peer_connections)),
+    WasNodeBlocked = IsBlocked(ar_test_node:remote_call(Node, ets, lookup,
+        [ar_http, block_peer_connections])),
+    ar_test_node:disconnect_from(Node),
+    try
+        Fun()
+    after
+        WasBlocked orelse ar_http:unblock_peer_connections(),
+        WasNodeBlocked orelse ar_test_node:remote_call(Node, ar_http,
+            unblock_peer_connections, [])
+    end.
+
+do_test_binary_block_body_limit(Key, B0) ->
+    Peer = ar_test_node:peer_ip(main),
+    %% Pin the historical HTTP limit separately from the production constant.
+    Limit = 15 * ?MiB,
+    %% Format 2 permits each transaction to travel with or without its data.
+    %% These sizes let the test choose the wire size after mining determines
+    %% the proof and header sizes. A block tag supplies the remaining bytes.
+    Unit = 2048,
+    Sizes = [Limit - ?MiB | [Unit bsl Bit || Bit <- lists:seq(0, 8)]],
+    TXs = [ar_test_node:sign_tx(peer1, Key, #{ last_tx => B0#block.indep_hash,
+        data => crypto:strong_rand_bytes(Size) }) || Size <- Sizes],
+    lists:foreach(fun(TX) ->
+        ar_test_node:assert_post_tx_to_peer(peer1, TX#tx{ data = <<>> }, false)
+    end, TXs),
+    ?assertEqual(ok, ar_test_await:txs_ready_for_mining(peer1, TXs)),
+    ar_test_node:mine(peer1),
+    {ok, [{MinedHash, _, _} | _]} = ar_test_await:node_height(peer1, 1),
+    Mined = ar_test_node:remote_call(peer1, ar_block_cache, get,
+        [block_cache, MinedHash]),
+    ?assertEqual(length(TXs), length(Mined#block.txs)),
+    MiningAddr = ar_test_node:remote_call(peer1, arweave_config, get,
+        [[mining, address]]),
+    MiningKey = ar_test_node:remote_call(peer1, ar_wallet, load_key,
+        [MiningAddr]),
+    [Large | Small] = TXs,
+    Template = Mined#block{tags = [<<>>]},
+    Stripped = [TX#tx{ data = <<>> } || TX <- Mined#block.txs],
+    BaseSize = byte_size(ar_serialize:block_to_binary(
+        Template#block{txs = Stripped})),
+    Remaining = Limit - BaseSize - Large#tx.data_size,
+    ?assert(Remaining >= 0 andalso Remaining div Unit < 512),
+    Inline = maps:from_list([{TX#tx.id, TX} || TX <- [Large |
+        [T || T <- Small, Remaining band T#tx.data_size =/= 0]]]),
+    WireTXs = [maps:get(TX#tx.id, Inline, TX) || TX <- Stripped],
+    MakeBlock = fun(Extra) ->
+        Tag = binary:copy(<<0>>, (Remaining rem Unit) + Extra),
+        sign_block(Template#block{txs = WireTXs, tags = [Tag]}, B0, MiningKey)
+    end,
+    Exact = MakeBlock(0),
+    Over = MakeBlock(1),
+    ?assertEqual(Limit + 1, byte_size(ar_serialize:block_to_binary(Over))),
+    ?assertMatch({ok, {{<<"413">>, _}, _, _, _, _}},
+        send_new_block(Peer, Over)),
+    ?assertEqual(Limit, byte_size(ar_serialize:block_to_binary(Exact))),
+    ?assertMatch({ok, {{<<"200">>, _}, _, <<"OK">>, _, _}},
+        send_new_block(Peer, Exact)),
+    {ok, [{Tip, _, _} | _]} = ar_test_await:node_height(main, 1),
+    ?assertEqual(Exact#block.indep_hash, Tip).
+
+block_announcement_size_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT, fun test_block_announcement_size/0}.
+
+test_block_announcement_size() ->
+    [B0] = ar_weave:init([]),
+    ar_test_node:start(B0),
+    %% Production allows 1000 transactions. Include both optional fields
+    %% and use the 27-byte recall offsets in the endpoint's size calculation.
+    RecallByte = 1 bsl (26 * 8),
+    Announcement = #block_announcement{
+        indep_hash = crypto:strong_rand_bytes(48),
+        previous_block = B0#block.indep_hash,
+        recall_byte = RecallByte, recall_byte2 = RecallByte,
+        solution_hash = crypto:strong_rand_bytes(32),
+        tx_prefixes = [<<Index:64>> || Index <- lists:seq(1, 1000)]
+    },
+    ?assertEqual(8186,
+        byte_size(ar_serialize:block_announcement_to_binary(Announcement))),
+    ?assertMatch({ok, {{<<"200">>, _}, _, _, _, _}},
+        ar_http_iface_client:send_block_announcement(
+            ar_test_node:peer_ip(main), Announcement)).
+
 %% ------------------------------------------------------------------------------------------
 %% post_2_7_test_
 %% ------------------------------------------------------------------------------------------

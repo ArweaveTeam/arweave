@@ -14,7 +14,8 @@
          stop/1
         ]).
 
--export([register_or_reject_call/2, reduce_for_peer/2]).
+-export([register_or_reject_call/2, register_or_reject_call/3,
+         reduce_for_peer/2, charge_body_timeout/2]).
 
 -ifdef(AR_TEST).
 -export([internal_concurrency_count/1]).
@@ -63,6 +64,16 @@ stop(_State) ->
 %% @end
 register_or_reject_call(LimiterRef, Peer) ->
     arweave_limiter_group:register_or_reject_call(LimiterRef, Peer).
+
+%% @doc Rate limit request. PeerClass is trusted, ranked or unranked. A ranked
+%% peer may also use the slots the group reserves for ranked peers, and a
+%% trusted peer those and the slots it reserves for trusted peers.
+register_or_reject_call(LimiterRef, Peer, PeerClass) ->
+    arweave_limiter_group:register_or_reject_call(LimiterRef, Peer, PeerClass).
+
+%% @doc Charge the peer's leaky bucket for a request body sent too slowly.
+charge_body_timeout(LimiterRef, Peer) ->
+    arweave_limiter_group:charge_body_timeout(LimiterRef, Peer).
 
 %% @doc Reduce leaky tokens for peer.
 %% @end

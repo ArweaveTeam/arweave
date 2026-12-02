@@ -43,6 +43,7 @@ children_spec() ->
                    ar_node_worker_spec(),
                    ar_semaphores_spec(),
                    ar_blacklist_middleware_spec(),
+                   ar_http_body_budget_spec(),
                    ar_http_iface_server_spec()
                   ]).
 
@@ -73,6 +74,17 @@ ar_http_iface_server_spec() ->
      }.
 
 %%--------------------------------------------------------------------
+%% ar_http_body_budget accounts the request body bytes held by the HTTP
+%% request processes, so it starts before the HTTP server.
+%%--------------------------------------------------------------------
+ar_http_body_budget_spec() ->
+    #{ id => ar_http_body_budget
+     , start => {ar_http_body_budget, start_link, []}
+     , type => worker
+     , shutdown => ?SHUTDOWN_TIMEOUT
+     }.
+
+%%--------------------------------------------------------------------
 %% ar_blacklist_middle process is transient, it will configure
 %% a timer and then return. In case of error, it should be
 %% restarted.
@@ -94,11 +106,13 @@ ar_semaphores_spec() ->
                    [{Name, Limit}
                     || {[semaphores, Name, limit], Limit} <-
                            arweave_config:get_all_with_prefix([semaphores])]),
-    [ ar_semaphore_spec(Name, N) || {Name, N} <- maps:to_list(Semaphores) ].
+    [ ar_semaphore_spec(Name, N,
+            arweave_config:get([semaphores, Name, queue_limit]))
+        || {Name, N} <- maps:to_list(Semaphores) ].
 
-ar_semaphore_spec(Name, N) ->
+ar_semaphore_spec(Name, N, QueueLimit) ->
     #{ id => Name
-     , start => {ar_semaphore, start_link, [Name, N]}
+     , start => {ar_semaphore, start_link, [Name, N, QueueLimit]}
      , type => worker
      , shutdown => ?SHUTDOWN_TIMEOUT
      }.

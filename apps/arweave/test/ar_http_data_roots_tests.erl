@@ -89,6 +89,35 @@ test_post_data_roots_after_reorg() ->
             ?DEFAULT_MODULE))
     end).
 
+post_data_roots_above_count_limit_test_() ->
+    {timeout, 120, fun test_post_data_roots_above_count_limit/0}.
+
+test_post_data_roots_above_count_limit() ->
+    [B0] = ar_weave:init(),
+    ar_test_node:start(B0),
+    BlockEnd = B0#block.weave_size,
+    Mocks = [{ar_disk_pool, get_threshold, fun() -> BlockEnd end}],
+    ar_test_node:run_with_mocked([main], Mocks, fun() ->
+        {ok, {TXRoot, BlockSize, _Entries} = DataRoots} =
+            ar_data_roots:get_block(0),
+        {ok, _} = ar_data_roots:remove_range(0, BlockEnd, ?DEFAULT_MODULE),
+        %% One entry more than a block may have transactions.
+        Entry = {crypto:strong_rand_bytes(32), 1, 0, <<>>},
+        TooMany = lists:duplicate(?BLOCK_TX_COUNT_LIMIT + 1, Entry),
+        ?assertMatch(
+            {ok, {{<<"400">>, _}, _, <<"{\"error\":\"invalid_format\"}">>,
+                _, _}},
+            post_data_roots(ar_serialize:data_roots_to_binary(
+                {TXRoot, BlockSize, TooMany}))),
+        ?assertNot(ar_data_roots:are_synced(0, BlockEnd, B0#block.tx_root,
+            ?DEFAULT_MODULE)),
+        %% The data roots of the block are accepted afterwards.
+        ?assertMatch({ok, {{<<"200">>, _}, _, <<>>, _, _}},
+            post_data_roots(ar_serialize:data_roots_to_binary(DataRoots))),
+        ?assert(ar_data_roots:are_synced(0, BlockEnd, B0#block.tx_root,
+            ?DEFAULT_MODULE))
+    end).
+
 data_roots_offset_without_block_test_() ->
     {timeout, 120, fun test_data_roots_offset_without_block/0}.
 

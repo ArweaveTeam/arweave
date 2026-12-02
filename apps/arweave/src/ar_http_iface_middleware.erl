@@ -2,7 +2,7 @@
 
 -behaviour(cowboy_middleware).
 
--export([execute/2, read_body_chunk/4]).
+-export([execute/2, reply_body_budget_exhausted/2]).
 
 -include_lib("arweave_config/include/arweave_config.hrl").
 -include_lib("arweave_storage/include/arweave_storage.hrl").
@@ -17,13 +17,28 @@
 
 -define(HANDLER_TIMEOUT, ?DEFAULT_HTTP_HANDLER_TIMEOUT_MS).
 -define(GET_DATA_ROOTS_SEMAPHORE_TIMEOUT, 5 * 1000).
+%% How long the request process waits for a handler it stops to exit. The
+%% handler has only a reference to drop by then.
+-define(STOP_HANDLER_TIMEOUT_MS, 1000).
 %% A GET /chunk or /chunk2 request that cannot start within five seconds gets
 %% a 503, so clients syncing from a saturated node see the overload and lower
 %% their concurrency instead of queueing deeper.
 -define(GET_CHUNK_SEMAPHORE_TIMEOUT, 5 * 1000).
+%% How long a request for a field or the data of a transaction waits for the
+%% transaction semaphore. A request that reads the data from the chunk storage
+%% waits for the transaction data semaphore after it, and the two waits
+%% together fit in the handler timeout.
+-define(GET_TX_FIELD_SEMAPHORE_TIMEOUT, 5 * 1000).
 
 -define(MAX_SERIALIZED_RECENT_HASH_LIST_DIFF, 2400). % 50 * 48.
 -define(MAX_SERIALIZED_MISSING_TX_INDICES, 125). % Every byte encodes 8 positions.
+%% Two 48-byte hashes, two recall bytes (1 + 27), a 2-byte count, 1000 8-byte
+%% transaction prefixes and a 32-byte solution hash add up to 8186 bytes.
+-define(MAX_SERIALIZED_BLOCK_ANNOUNCEMENT, (10 * 1024)).
+%% A tx root (1 + 32), a block size (2 + 27), a 4-byte count and 1000 entries
+%% of a 32-byte data root, a tx size and offset (1 + 9 each) and a tx path
+%% (3 + 2176) add up to 2,231,066 bytes (2.13 MiB).
+-define(MAX_SERIALIZED_DATA_ROOTS, (5 * 512 * 1024)).
 
 -define(MAX_BLOCK_INDEX_RANGE_SIZE, 10000).
 
@@ -39,6 +54,7 @@
 %% the cowboy_handler middleware run prometheus_cowboy2_handler.
 execute(Req, #{ handler := ar_http_iface_handler }) ->
     Pid = self(),
+    StartTime = erlang:monotonic_time(microsecond),
     HandlerPid = spawn_link(fun() ->
         {Duration, Response = {Code, _, _, Resp}}
             = timer:tc(fun() ->
@@ -53,7 +69,7 @@ execute(Req, #{ handler := ar_http_iface_handler }) ->
         {timeout, HandlerPid, Req},
         #{ skip_on_shutdown => false }
     ),
-    loop(TimeoutRef);
+    loop(TimeoutRef, StartTime);
 execute(Req, Env) ->
     {ok, Req, Env}.
 
@@ -137,7 +153,7 @@ log_version(_Code, _Resp, Buffer) ->
 %% This following loop function allows us to work around this
 %% limitation. (see https://github.com/ninenines/cowboy/issues/1374)
 %% @end
-loop(TimeoutRef) ->
+loop(TimeoutRef, StartTime) ->
     receive
         {handled, {Status, Headers, Body, HandledReq}} ->
             timer:cancel(TimeoutRef),
@@ -146,16 +162,16 @@ loop(TimeoutRef) ->
             {stop, RepliedReq};
         {read_complete_body, From, Req, SizeLimit} ->
             case catch ar_http_req:body(Req, SizeLimit) of
+                {'EXIT', body_budget_exhausted} ->
+                    %% Answer in place of the handler, so that every endpoint
+                    %% answers the same.
+                    timer:cancel(TimeoutRef),
+                    stop_handler(From),
+                    reply_body_budget_exhausted(Req, StartTime);
                 Term ->
-                    From ! {read_complete_body, Term}
-            end,
-            loop(TimeoutRef);
-        {read_body_chunk, From, Req, Size, Timeout} ->
-            case catch ar_http_req:read_body_chunk(Req, Size, Timeout) of
-                Term ->
-                    From ! {read_body_chunk, Term}
-            end,
-            loop(TimeoutRef);
+                    From ! {read_complete_body, Term},
+                    loop(TimeoutRef, StartTime)
+            end;
         {timeout, HandlerPid, InitialReq} ->
             unlink(HandlerPid),
             exit(HandlerPid, handler_timeout),
@@ -163,9 +179,40 @@ loop(TimeoutRef) ->
                           {peer, ar_http_util:arweave_peer(InitialReq)},
                           {method, cowboy_req:method(InitialReq)},
                           {path, cowboy_req:path(InitialReq)}]),
-            RepliedReq = cowboy_req:reply(500, #{}, <<"Handler timeout">>, InitialReq),
-            {stop, RepliedReq}
+            reply_for_handler(500, <<"Handler timeout">>, InitialReq, StartTime)
     end.
+
+%% @doc Have the handler process, which waits for its request body, give
+%% up what it holds for the request, and wait until it is gone.
+stop_handler(Handler) ->
+    unlink(Handler),
+    MonitorRef = monitor(process, Handler),
+    Handler ! {read_complete_body, {'EXIT', body_budget_exhausted}},
+    receive
+        {'DOWN', MonitorRef, process, Handler, _Reason} ->
+            ok
+    after ?STOP_HANDLER_TIMEOUT_MS ->
+        exit(Handler, kill),
+        demonitor(MonitorRef, [flush])
+    end.
+
+%% @doc Answer a request the request body budget has no room for, which
+%% arrived at StartTime in microseconds of monotonic time.
+reply_body_budget_exhausted(Req, StartTime) ->
+    ?LOG_DEBUG([{event, body_budget_exhausted},
+                {method, cowboy_req:method(Req)},
+                {path, cowboy_req:path(Req)}]),
+    Body = jiffy:encode(#{ error => body_budget_exhausted }),
+    reply_for_handler(503, Body, Req, StartTime).
+
+%% @doc Reply in place of a handler process that was stopped, with the
+%% headers and the access log entry its own reply would have had.
+reply_for_handler(Status, Body, Req, StartTime) ->
+    {Status, Headers, Body, Req} =
+        add_cors_headers(Req, {Status, #{}, Body, Req}),
+    Duration = erlang:monotonic_time(microsecond) - StartTime,
+    log(Status, Req, #{ duration => Duration }),
+    {stop, cowboy_req:reply(Status, Headers, Body, Req)}.
 
 handle(Req, Pid) ->
     Peer = ar_http_util:arweave_peer(Req),
@@ -224,6 +271,13 @@ acquire_http_semaphore(Name, Timeout) ->
         _ ->
             {error, timeout}
     end.
+
+%% @doc Take the transaction data semaphore. The caller read the transaction
+%% under the transaction semaphore and gives that one back first, so that a
+%% request waiting for the data does not hold it.
+acquire_get_tx_data_semaphore() ->
+    ar_semaphore:release(get_tx),
+    acquire_http_semaphore(get_tx_data).
 
 timeout_response(Req) ->
     {503, #{}, jiffy:encode(#{ error => timeout }), Req}.
@@ -386,13 +440,23 @@ handle(<<"GET">>, [<<"tx">>, Hash, << "data.", _/binary >>], Req, _Pid) ->
                 {error, invalid} ->
                     {400, #{}, <<"Invalid hash.">>, Req};
                 {ok, ID} ->
-                    case read_public_tx(ID) of
-                        unavailable ->
-                            {404, #{ <<"content-type">> => <<"text/html; charset=utf-8">> }, sendfile("genesis_data/not_found.html"), Req};
-                        hidden ->
-                            {202, #{}, <<"Pending">>, Req};
-                        #tx{} = TX ->
-                            serve_tx_html_data(Req, TX)
+                    maybe
+                        ok ?= acquire_http_semaphore(get_tx,
+                                ?GET_TX_FIELD_SEMAPHORE_TIMEOUT),
+                        case read_public_tx(ID) of
+                            unavailable ->
+                                {404, #{ <<"content-type">> =>
+                                        <<"text/html; charset=utf-8">> },
+                                    sendfile("genesis_data/not_found.html"),
+                                    Req};
+                            hidden ->
+                                {202, #{}, <<"Pending">>, Req};
+                            #tx{} = TX ->
+                                serve_tx_html_data(Req, TX)
+                        end
+                    else
+                        {error, timeout} ->
+                            timeout_response(Req)
                     end
             end
     end;
@@ -646,7 +710,7 @@ handle(<<"POST">>, [<<"data_roots">>, OffsetBin], Req, Pid) ->
         {reply, Reply} ->
             Reply;
         Offset2 ->
-            case read_complete_body(Req, Pid) of
+            case read_complete_body(Req, Pid, ?MAX_SERIALIZED_DATA_ROOTS) of
                 {ok, Body, Req2} ->
                     case ar_serialize:binary_to_data_roots(Body) of
                         {ok, DataRoots} ->
@@ -698,7 +762,7 @@ handle(<<"POST">>, [<<"chunk">>], Req, Pid) ->
 %% 200 (optionally specifying missing transactions and chunk in the response)
 %% or 208 (already processing the block).
 handle(<<"POST">>, [<<"block_announcement">>], Req, Pid) ->
-    case read_complete_body(Req, Pid) of
+    case read_complete_body(Req, Pid, ?MAX_SERIALIZED_BLOCK_ANNOUNCEMENT) of
         {ok, Body, Req2} ->
             try ar_serialize:binary_to_block_announcement(Body) of
                 {ok, #block_announcement{} = Announcement} ->
@@ -1324,7 +1388,13 @@ handle(<<"GET">>, [<<"tx">>, Hash, Field], Req, _Pid) ->
             {error, invalid} ->
                 {reply, {400, #{}, <<"Invalid hash.">>, Req}};
             {ok, ID} ->
-                {read_public_tx(ID), ID}
+                case acquire_http_semaphore(get_tx,
+                        ?GET_TX_FIELD_SEMAPHORE_TIMEOUT) of
+                    ok ->
+                        {read_public_tx(ID), ID};
+                    {error, timeout} ->
+                        {reply, timeout_response(Req)}
+                end
         end,
     case ReadTX of
         {unavailable, TXID} ->
@@ -1751,7 +1821,7 @@ serve_tx_data(Req, #tx{ format = 2, id = ID, data_size = DataSize } = TX) ->
             {200, #{}, sendfile(DataFilename), Req};
         false ->
             maybe
-                ok ?= acquire_http_semaphore(get_tx_data),
+                ok ?= acquire_get_tx_data_semaphore(),
                 case ar_data_sync:get_tx_data(ID) of
                     {ok, Data} ->
                         {200, #{}, arweave_lib_util:encode(Data), Req};
@@ -1790,7 +1860,7 @@ serve_format_2_html_data(Req, ContentType, TX) ->
             {200, #{ <<"content-type">> => ContentType }, Data, Req};
         {error, enoent} ->
             maybe
-                ok ?= acquire_http_semaphore(get_tx_data),
+                ok ?= acquire_get_tx_data_semaphore(),
                 case ar_data_sync:get_tx_data(TX#tx.id) of
                     {ok, Data} ->
                         {200, #{ <<"content-type">> => ContentType }, Data, Req};
@@ -2070,6 +2140,8 @@ handle_post_tx2(TX, Req, Req2) ->
     PostTxTimeout = arweave_config:get([gossip, tx, post_timeout]),
     case acquire_http_semaphore(post_tx, PostTxTimeout * 1000) of
         {error, timeout} ->
+            Ref = erlang:get(tx_id_ref),
+            ar_ignore_registry:remove_ref(TX#tx.id, Ref),
             {503, #{}, <<>>, Req2};
         ok ->
             Peer = ar_http_util:arweave_peer(Req),
@@ -2111,8 +2183,8 @@ handle_post_tx_accepted(Req, TX, Peer) ->
     %% Exclude successful requests with valid transactions from the
     %% IP-based throttling, to avoid connectivity issues at the times
     %% of excessive transaction volumes.
-    {A, B, C, D, _} = Peer, %%-> Peer is the peer key for the general rate limiter group.
-    arweave_limiter:reduce_for_peer(general, {A, B, C, D}),
+    {A, B, C, D, _} = Peer, %%-> Peer is the peer key for the gossip rate limiter group.
+    arweave_limiter:reduce_for_peer(gossip, {A, B, C, D}),
     BodyReadTime = ar_http_req:body_read_time(Req),
     ar_peers:rate_gossiped_data(Peer, tx,
                                 erlang:convert_time_unit(BodyReadTime, native, microsecond),
@@ -3349,6 +3421,7 @@ post_tx_parse_id(check_ignore_list, {TXID, Req, Pid, Encoding}) ->
         false ->
             Ref = make_ref(),
             erlang:put(tx_id_ref, Ref),
+            erlang:put(tx_id_claim, {TXID, Ref}),
             ar_ignore_registry:add_ref(TXID, Ref, 5000),
             post_tx_parse_id(read_body, {TXID, Req, Pid, Encoding})
     end;
@@ -3362,8 +3435,10 @@ post_tx_parse_id(read_body, {TXID, Req, Pid, Encoding}) ->
                     post_tx_parse_id(parse_binary, {TXID, Req2, Body})
             end;
         {error, body_size_too_large} ->
+            release_tx_id_claim(),
             {error, body_size_too_large, Req};
         {error, timeout} ->
+            release_tx_id_claim(),
             {error, timeout}
     end;
 post_tx_parse_id(parse_json, {TXID, Req, Body}) ->
@@ -3544,32 +3619,28 @@ handle_get_vdf2(Req, Call, Format) ->
 read_complete_body(Req, Pid) ->
     read_complete_body(Req, Pid, ?MAX_BODY_SIZE).
 
+%% @doc Stop ignoring the transaction this process claimed by the ID in the
+%% request headers, if it claimed one: the node has not got the transaction.
+release_tx_id_claim() ->
+    case erlang:get(tx_id_claim) of
+        {TXID, Ref} ->
+            ar_ignore_registry:remove_ref(TXID, Ref);
+        undefined ->
+            ok
+    end.
+
 read_complete_body(Req, Pid, SizeLimit) ->
     Pid ! {read_complete_body, self(), Req, SizeLimit},
     receive
+        {read_complete_body, {'EXIT', body_budget_exhausted}} ->
+            %% The request process replies in place of this one.
+            release_tx_id_claim(),
+            exit(body_budget_exhausted);
         {read_complete_body, {'EXIT', timeout}} ->
-            ?LOG_WARNING([{event, body_read_cowboy_timeout}, {method, cowboy_req:method(Req)},
-                          {path, cowboy_req:path(Req)}]),
+            %% ar_http_req logs the read that ran out of time.
             {error, timeout};
         {read_complete_body, Term} ->
             Term
-    end.
-
-read_body_chunk(Req, Pid, Size, Timeout) ->
-    Pid ! {read_body_chunk, self(), Req, Size, Timeout},
-    receive
-        {read_body_chunk, {'EXIT', timeout}} ->
-            Peer = ar_http_util:arweave_peer(Req),
-            ?LOG_DEBUG([{event, body_read_cowboy_timeout}, {method, cowboy_req:method(Req)},
-                        {path, cowboy_req:path(Req)}, {peer, arweave_lib_util:format_peer(Peer)}]),
-            {error, timeout};
-        {read_body_chunk, Term} ->
-            Term
-    after Timeout ->
-            Peer = ar_http_util:arweave_peer(Req),
-            ?LOG_DEBUG([{event, body_read_timeout}, {method, cowboy_req:method(Req)},
-                        {path, cowboy_req:path(Req)}, {peer, arweave_lib_util:format_peer(Peer)}]),
-            {error, timeout}
     end.
 
 handle_mining_h1(Req, Pid) ->

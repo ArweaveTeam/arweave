@@ -180,6 +180,145 @@ http2_rate_limit_test() ->
         ok = arweave_config:set([peers, local], OldLocalPeers)
     end.
 
+%% @doc A caller in the local peers list is served while the group of the
+%% path has no room, its client drops the quota it kept, and the group
+%% applies to the caller again once it is taken off the list.
+local_peer_is_not_limited_test() ->
+    Parent = self(),
+    Calls = atomics:new(1, []),
+    OldLimit = arweave_config:get([limiter, metrics, concurrency_limit]),
+    OldLocalPeers = arweave_config:get([peers, local]),
+    %% One held request takes the only slot of the group.
+    ok = arweave_config:set([limiter, metrics, concurrency_limit], 1),
+    ok = arweave_config:set([peers, local], []),
+    HoldFirst = fun(Req) ->
+        case atomics:add_get(Calls, 1, 1) of
+            1 ->
+                Parent ! {limited_request_held, self()},
+                receive release -> ok after 10000 -> error(not_released) end;
+            _ -> ok
+        end,
+        {_IP, PeerClass} = ar_http_iface_rate_limiter_middleware:request_peer(),
+        {200, #{}, term_to_binary({cowboy_req:version(Req), PeerClass})}
+    end,
+    Routes = #{{<<"GET">>, <<"/metrics">>} => HoldFirst},
+    Opts = #{middlewares => [ar_http_iface_rate_limiter_middleware,
+        cowboy_router, cowboy_handler]},
+    try
+        with_server(Routes, Opts, fun(Peer) ->
+            Request = #{method => get, peer => Peer, path => "/metrics",
+                timeout => 5000, headers => [{<<"x-p2p-port">>,
+                    integer_to_binary(element(5, Peer))}]},
+            First = start_request(Request),
+            Handler = receive
+                {limited_request_held, PID} -> PID
+            after 3000 -> error(no_held_request)
+            end,
+            try
+                ?assertMatch({ok, {{<<"429">>, _}, _, _, _, _}},
+                    ar_http:req(Request)),
+                ?assert(arweave_throttling:is_throttled(Peer, "/metrics")),
+                %% The caller joins the list. It is served with the slot
+                %% still taken, as a trusted peer and with no quota headers.
+                ok = arweave_config:set([peers, local], [Peer]),
+                {ok, {{<<"200">>, _}, Headers, Body, _, _}} =
+                    ar_http:req(Request),
+                ?assertMatch({_Version, trusted}, binary_to_term(Body)),
+                ?assertEqual(undefined, proplists:get_value(
+                    <<"ratelimit-remaining">>, Headers)),
+                ok = ar_test_await:until(quota_dropped, fun() ->
+                    not arweave_throttling:is_throttled(Peer, "/metrics")
+                end),
+                %% Off the list, the caller is refused for the taken slot.
+                ok = arweave_config:set([peers, local], []),
+                ?assertMatch({ok, {{<<"429">>, _}, _, _, _, _}},
+                    ar_http:req(Request)),
+                Handler ! release,
+                %% The held request came before the caller joined the list,
+                %% as the unranked or ranked peer the address is then.
+                {_Version, HeldPeerClass} = request_result(First),
+                ?assertNotEqual(trusted, HeldPeerClass),
+                %% The held request and the one of the local peer.
+                ?assertEqual(2, atomics:get(Calls, 1))
+            after
+                Handler ! release
+            end
+        end)
+    after
+        ok = arweave_config:set([limiter, metrics, concurrency_limit],
+            OldLimit),
+        ok = arweave_config:set([peers, local], OldLocalPeers)
+    end.
+
+%% @doc A configured VDF client is counted by its address and port on a VDF
+%% route, so it is served while another caller at its address holds every
+%% slot the group gives one peer. Its responses keep the quota headers.
+vdf_peer_has_its_own_allowance_on_vdf_routes_test() ->
+    Parent = self(),
+    Calls = atomics:new(1, []),
+    Key = [limiter, get_vdf, peer_concurrency_limit],
+    OldLimit = arweave_config:get(Key),
+    OldLocalPeers = arweave_config:get([peers, local]),
+    %% One held request takes the only slot of the caller's address.
+    ok = arweave_config:set(Key, 1),
+    ok = arweave_config:set([peers, local], []),
+    HoldFirst = fun(_Req) ->
+        case atomics:add_get(Calls, 1, 1) of
+            1 ->
+                Parent ! {limited_request_held, self()},
+                receive release -> ok after 10000 -> error(not_released) end;
+            _ -> ok
+        end,
+        {200, #{}, <<>>}
+    end,
+    Routes = #{{<<"GET">>, <<"/vdf2">>} => HoldFirst},
+    Opts = #{middlewares => [ar_http_iface_rate_limiter_middleware,
+        cowboy_router, cowboy_handler]},
+    %% The node keeps the peers it resolved in the table of ar_peers.
+    OwnsTable = ets:whereis(ar_peers) == undefined,
+    case OwnsTable of
+        true -> ets:new(ar_peers, [set, public, named_table]);
+        false -> ok
+    end,
+    %% A request without the x-p2p-port header counts as one from port 1984,
+    %% the default port of a node.
+    VDFClient = {vdf_client_peer, {127, 0, 0, 1, 1984}},
+    try
+        with_server(Routes, Opts, fun(Peer) ->
+            Request = #{method => get, peer => Peer, path => "/vdf2",
+                timeout => 5000},
+            _First = start_request(Request),
+            Handler = receive
+                {limited_request_held, PID} -> PID
+            after 3000 -> error(no_held_request)
+            end,
+            try
+                ?assertMatch({ok, {{<<"429">>, _}, _, _, _, _}},
+                    ar_http:req(Request)),
+                true = ets:insert(ar_peers, {VDFClient, "vdf-client"}),
+                {ok, {{<<"200">>, _}, Headers, _, _, _}} =
+                    ar_http:req(Request),
+                ?assertNotEqual(undefined, proplists:get_value(
+                    <<"ratelimit-remaining">>, Headers)),
+                %% Once it is no VDF client, the caller is counted by its
+                %% address again.
+                true = ets:delete(ar_peers, VDFClient),
+                ?assertMatch({ok, {{<<"429">>, _}, _, _, _, _}},
+                    ar_http:req(Request))
+            after
+                Handler ! release
+            end
+        end)
+    after
+        ets:delete(ar_peers, VDFClient),
+        case OwnsTable of
+            true -> ets:delete(ar_peers);
+            false -> ok
+        end,
+        ok = arweave_config:set(Key, OldLimit),
+        ok = arweave_config:set([peers, local], OldLocalPeers)
+    end.
+
 %% @doc Footprint discovery requests are counted against their own limiter
 %% group, not the general group that block and transaction gossip uses.
 footprint_paths_use_footprints_limiter_test() ->

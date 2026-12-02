@@ -10,7 +10,8 @@
 -ifdef(AR_TEST).
 -export([
          metrics/0,
-         tracked_items/1
+         tracked_items/1,
+         concurrency_peaks/1
         ]).
 -endif.
 
@@ -40,8 +41,18 @@ add_metric_family({Name, Type, Help, Metrics}, Callback) ->
 metrics() ->
     AllInfo = arweave_limiter_sup:all_info(),
     [
-     {ar_limiter_tracked_items_total, gauge, "tracked requests, timestamps, leaky tokens", tracked_items(AllInfo)}
+     {ar_limiter_tracked_items_total, gauge, "tracked requests, timestamps, leaky tokens", tracked_items(AllInfo)},
+     {ar_limiter_concurrency_peak, gauge,
+      "The most calls in flight at once over the last one to two minutes: "
+      "on one worker of the group, of one peer, and of unranked peers on "
+      "one worker",
+      concurrency_peaks(AllInfo)}
     ].
+
+concurrency_peaks(AllInfo) ->
+    [{[{limiter_id, ID}, {scope, Scope}], Peak}
+     || {ID, #{concurrency_peaks := Peaks}} <- AllInfo,
+        {Scope, Peak} <- lists:sort(maps:to_list(Peaks))].
 
 tracked_items(AllInfo) ->
     lists:foldl(fun tracked_items_info/2, [], AllInfo).

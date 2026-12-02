@@ -156,20 +156,22 @@ update_quota(Peer, Path, Headers) when is_tuple(Peer),
                     %% We received group quota information for a {Peer, Path} pair we
                     %% haven't seen before. GroupID might have been seen for other Paths
                     %% for this Peer.
-                    case validate_group_id(Peer, HeaderGroupID) of
-                        {error, Reason} = E ->
-                            maybe_log_update_error(Peer, Path, 'unknown', Reason),
-                            E;
-                        {ok, HeaderGroupID} ->
-                            %% Then we can look for the throttling group process.
-                            assign_to_throttling_group(Peer, Path, HeaderGroupID, Quota)
-                    end;
+                    assign_to_new_throttling_group(Peer, Path, HeaderGroupID,
+                                                   Quota);
+                {ok, HeaderGroupID} ->
+                    %% The group may have stopped after being idle,
+                    %% in which case it is started again here.
+                    assign_to_throttling_group(Peer, Path, HeaderGroupID,
+                        Quota);
                 {ok, GroupID} ->
-                    case HeaderGroupID =:= GroupID of
+                    %% The peer now counts the path against another group,
+                    %% as it does after an upgrade that moved the path. A
+                    %% path moves to a group of the local limiter or to one
+                    %% the peer has reported before.
+                    case is_known_group_id(Peer, HeaderGroupID) of
                         true ->
-                            %% The group may have stopped after being idle,
-                            %% in which case it is started again here.
-                            assign_to_throttling_group(Peer, Path, GroupID, Quota);
+                            assign_to_new_throttling_group(Peer, Path,
+                                HeaderGroupID, Quota);
                         false ->
                             E = {group_mismatch, GroupID, HeaderGroupID},
                             maybe_log_update_error(Peer, Path, 'unknown', E),
@@ -177,6 +179,27 @@ update_quota(Peer, Path, Headers) when is_tuple(Peer),
                     end
             end
     end.
+
+%% @doc Route the path to a group the peer has not reported for it before,
+%% unless the peer has reported too many groups.
+assign_to_new_throttling_group(Peer, Path, HeaderGroupID, Quota) ->
+    case validate_group_id(Peer, HeaderGroupID) of
+        {ok, HeaderGroupID} ->
+            assign_to_throttling_group(Peer, Path, HeaderGroupID, Quota);
+        {error, Reason} = E ->
+            maybe_log_update_error(Peer, Path, 'unknown', Reason),
+            E;
+        {too_many_groups, HeaderGroupID} = E ->
+            maybe_log_update_error(Peer, Path, 'unknown', E),
+            E
+    end.
+
+%% @doc Whether the local limiter has the group or the peer has reported it
+%% before.
+is_known_group_id(Peer, GroupID) ->
+    is_exempt_from_process_limit(GroupID)
+        orelse arweave_throttling_distinct_group:is_stored(Peer, GroupID)
+            =:= {ok, true}.
 
 try_mark_peer_incompatible(Peer, Path, Reason) ->
     case arweave_throttling_peer_compatibility:is_peer_marked_compatible(Peer) of

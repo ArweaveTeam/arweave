@@ -66,7 +66,9 @@
 %% Public API: webhooks, semaphores, features, limiter
 -export([
     feature_enabled/1,
-    limiter_groups/0
+    limiter_groups/0,
+    limiter_peer_reserve/4,
+    limiter_body_timeout_charge/2
 ]).
 
 %% Public API: peer parsing
@@ -245,6 +247,20 @@ feature_enabled(Flag) ->
 -spec limiter_groups() -> [atom()].
 limiter_groups() ->
     arweave_config_options_limiter:group_ids().
+
+%% @doc Return the slots of the reserve or the per-peer limit Field of a
+%% limiter group whose concurrency limit is ConcurrencyLimit, given the
+%% Configured value of the option, which is auto when it is not set.
+limiter_peer_reserve(GroupID, Field, Configured, ConcurrencyLimit) ->
+    arweave_config_options_limiter:peer_reserve(GroupID, Field, Configured,
+        ConcurrencyLimit).
+
+%% @doc Return the tokens a request body timeout costs a peer in a limiter
+%% group whose leaky rate limit is LeakyLimit, given the Configured value of
+%% the option, which is auto when it is not set.
+limiter_body_timeout_charge(Configured, LeakyLimit) ->
+    arweave_config_options_limiter:body_timeout_charge(Configured,
+        LeakyLimit).
 
 %% @doc Parse a peer string into peer tuples, resolving host names, or return
 %% {error, invalid}.

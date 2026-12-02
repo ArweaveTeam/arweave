@@ -67,7 +67,7 @@ init_per_testcase(TestCase, Config) ->
     ?setTSMock(0),
 
     {module, arweave_limiter_time} = code:ensure_loaded(arweave_limiter_time),
-    ok = meck:new(arweave_limiter_time, []),
+    ok = meck:new(arweave_limiter_time, [passthrough]),
     ok = meck:expect(arweave_limiter_time, ts_now,
                     fun() ->
                             [{?CLOCK_KEY, Value}] = ets:lookup(?CLOCK_TABLE, ?CLOCK_KEY),

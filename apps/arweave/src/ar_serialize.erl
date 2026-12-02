@@ -1311,8 +1311,10 @@ data_roots_to_binary({TXRoot, BlockSize, DataRootEntries}) when is_binary(TXRoot
 
 %% @doc Decode data_roots_to_binary/1 payload.
 binary_to_data_roots(<< TXRootSize:8, TXRoot:TXRootSize/binary,
-        BlockSizeSize:16, BlockSize:(BlockSizeSize*8),
-        Count:32, Rest/binary >>) when TXRootSize == 0; TXRootSize == 32; Count =< ?BLOCK_TX_COUNT_LIMIT ->
+        BlockSizeSize:16, BlockSize:(BlockSizeSize * 8),
+        Count:32, Rest/binary >>)
+        when (TXRootSize == 0 orelse TXRootSize == 32),
+            Count =< ?BLOCK_TX_COUNT_LIMIT ->
     case catch binary_to_data_root_entries(Count, Rest, []) of
         {ok, DataRootEntries, <<>>} ->
             {ok, {TXRoot, BlockSize, lists:reverse(DataRootEntries)}};

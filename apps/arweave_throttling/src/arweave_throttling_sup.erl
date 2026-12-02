@@ -15,8 +15,6 @@
 
 -include_lib("arweave/include/ar_sup.hrl").
 
--define(PMAP_TIMEOUT, 1000).
-
 %% API
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
@@ -24,10 +22,11 @@ start_link() ->
 all_info() ->
     lists:filtermap(fun group_info/1, running_groups()).
 
+%% @doc Ask every running group to forget `Peer' without waiting for them.
 reset_peer_in_all_groups(Peer) ->
-    Groups = running_groups(),
-    arweave_lib_util:pmap(fun(GroupID) -> arweave_throttling_group:reset_peer(GroupID, Peer) end,
-         Groups, ?PMAP_TIMEOUT).
+    lists:foreach(
+        fun(GroupID) -> arweave_throttling_group:reset_peer(GroupID, Peer) end,
+        running_groups()).
 
 %% @doc Number of running group processes; groups stopped after being
 %% idle are not counted.

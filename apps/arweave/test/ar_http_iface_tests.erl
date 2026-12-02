@@ -2,6 +2,7 @@
 -test_peers([peer1]).
 
 -include_lib("arweave/include/ar.hrl").
+-include_lib("arweave_config/include/arweave_config.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
 start_node() ->
@@ -99,6 +100,7 @@ batch_test_() ->
                 test_register(fun test_find_external_tx/1, GenesisData),
                 test_register(fun test_add_tx_and_get_last/1, GenesisData),
                 test_register(fun test_get_subfields_of_tx/1, GenesisData),
+                test_register(fun test_tx_field_semaphores/1, GenesisData),
                 test_register(fun test_get_ecdsa_owner_of_tx/1, GenesisData),
                 test_register(fun test_get_pending_tx/1, GenesisData),
                 test_register(fun test_get_tx_body/1, GenesisData),
@@ -777,6 +779,80 @@ test_get_subfields_of_tx({_, Wallet1, _, _}) ->
     %% transaction JSON.
     ?assertEqual({<<"400">>, <<"{\"error\":\"invalid_field\"}">>},
         GetField("owner_address")).
+
+%% @doc Check which semaphores the requests for a field or the data of a
+%% transaction take.
+test_tx_field_semaphores({_, Wallet1, _, _}) ->
+    LocalHeight = ar_node:get_height(),
+    TX = ar_test_node:sign_tx(main, Wallet1, #{ data => <<"DATA">> }),
+    ar_http_iface_client:send_tx_binary(ar_test_node:peer_ip(main), TX#tx.id,
+            ar_serialize:tx_to_binary(TX)),
+    ?assertEqual(ok, ar_test_await:txs_ready_for_mining(main, [TX])),
+    ar_test_node:mine(),
+    ?assertMatch({ok, _}, ar_test_await:node_height(main, LocalHeight + 1)),
+    ?assertMatch({ok, _}, ar_test_await:http_tx_data(main, TX#tx.id)),
+    EncodedTXID = binary_to_list(arweave_lib_util:encode(TX#tx.id)),
+    Paths = [
+        "/tx/" ++ EncodedTXID ++ "/format",
+        "/tx/" ++ EncodedTXID ++ "/data",
+        "/tx/" ++ EncodedTXID ++ "/data.html",
+        "/" ++ EncodedTXID
+    ],
+    GetStatus =
+        fun(Path) ->
+            {ok, {{Status, _}, _, _, _, _}} = ar_http:req(#{
+                method => get,
+                peer => ar_test_node:peer_ip(main),
+                path => Path
+            }),
+            Status
+        end,
+    ?assertEqual([<<"200">> || _ <- Paths], lists:map(GetStatus, Paths)),
+    %% The transaction semaphore has no room.
+    NoRoom = {ar_semaphore, acquire, fun
+        (get_tx, _Timeout) -> {error, queue_full};
+        (Name, Timeout) -> meck:passthrough([Name, Timeout])
+    end},
+    ar_test_node:run_with_mocked([main], [NoRoom], fun() ->
+        ?assertEqual([<<"503">> || _ <- Paths], lists:map(GetStatus, Paths))
+    end),
+    %% The data has no file of its own and comes from the chunk storage,
+    %% under the transaction data semaphore. The request gives the
+    %% transaction semaphore back before it takes that one.
+    ?assertNot(filelib:is_file(ar_storage:tx_data_filepath(TX))),
+    TestPid = self(),
+    Record = [
+        {ar_semaphore, acquire, fun(Name, Timeout) ->
+            TestPid ! {semaphore, self(), {acquire, Name, Timeout}},
+            meck:passthrough([Name, Timeout])
+        end},
+        {ar_semaphore, release, fun(Name) ->
+            TestPid ! {semaphore, self(), {release, Name}},
+            meck:passthrough([Name])
+        end}
+    ],
+    ar_test_node:run_with_mocked([main], Record, fun() ->
+        GetStatus("/tx/" ++ EncodedTXID ++ "/data")
+    end),
+    Events = semaphore_events(),
+    [Handler] = [Pid || {Pid, {release, get_tx}} <- Events],
+    ?assertMatch(
+        [{acquire, get_tx, _}, {release, get_tx}, {acquire, get_tx_data, _}],
+        [Event || {Pid, Event} <- Events, Pid == Handler]),
+    %% The two waits together fit in the handler timeout.
+    Waits = [Timeout || {Pid, {acquire, _Name, Timeout}} <- Events,
+            Pid == Handler],
+    ?assert(lists:sum(Waits) < ?DEFAULT_HTTP_HANDLER_TIMEOUT_MS).
+
+%% @doc Return the semaphore calls the mocks of test_tx_field_semaphores/1
+%% reported, with the calling processes, in the order of arrival.
+semaphore_events() ->
+    receive
+        {semaphore, Pid, Event} ->
+            [{Pid, Event} | semaphore_events()]
+    after 0 ->
+        []
+    end.
 
 %% @doc Fund an ECDSA wallet from an RSA wallet, spend from it, and check the
 %% owner and ecdsa_owner fields of both transactions.

@@ -27,6 +27,15 @@ all_metrics() ->
             {help, "The total amount of bytes accepted by the HTTP server, per endpoint"},
             {labels, [route]}
         ]},
+        {prometheus_gauge, [
+            {name, http_server_body_bytes_in_flight},
+            {help, "The bytes of HTTP request bodies held by requests in flight"}
+        ]},
+        {prometheus_counter, [
+            {name, http_server_body_budget_rejections_total},
+            {help, "The number of HTTP request bodies rejected because the "
+                   "in-flight body budget was used up"}
+        ]},
         {prometheus_counter, [
             {name, http_server_served_bytes_total},
             {help, "The total amount of bytes served by the HTTP server, per endpoint"},

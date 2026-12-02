@@ -309,12 +309,11 @@ reset(GroupID) ->
         gen_server:call(Pid, reset)
     end.
 
-%% @doc when we don't know the quota for a remote peer anymore, we remove
-%% it from all
+%% @doc Asynchronously drop the state of a peer whose quota is no longer known.
 reset_peer(GroupID, Peer) ->
     maybe
         {ok, Pid} ?= arweave_throttling_process:get(GroupID),
-        gen_server:call(Pid, {reset_peer, Peer})
+        gen_server:cast(Pid, {reset_peer, Peer})
     end.
 
 turn_off(GroupID) ->
@@ -386,11 +385,6 @@ handle_call(reset, _From, #{peers := Peers, monitors := Monitors} = State) ->
                     erlang:demonitor(MRef, [flush])
             end, ok, Monitors),
     {reply, ok, State#{peers := #{}, monitors := #{}}};
-%% Does not reset the idle timer: it forgets a peer whose quota is no longer
-%% known, which is cleanup rather than use of the group.
-handle_call({reset_peer, Peer}, _From, State) ->
-    {reply, ok, forget_peer(Peer, State)};
-
 %% Does not reset the idle timer: test-only switch, not group traffic.
 handle_call(turn_off, _From, State) ->
     {reply, ok, State#{is_enabled => false}};
@@ -434,6 +428,10 @@ handle_cast({cancel_request, Peer, Ref}, #{peers := Peers, monitors := Monitors}
         error ->
             {noreply, State}
     end;
+%% Does not reset the idle timer: it forgets a peer whose quota is no longer
+%% known, which is cleanup rather than use of the group.
+handle_cast({reset_peer, Peer}, State) ->
+    {noreply, forget_peer(Peer, State)};
 handle_cast(Msg, State) ->
     ?LOG_WARNING([{event, unhandled_cast}, {module, ?MODULE},
                 {msg, Msg}]),

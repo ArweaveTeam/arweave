@@ -71,6 +71,13 @@
 -define(MAX_PARALLEL_GET_DATA_ROOTS_REQUESTS, 1).
 -define(MAX_PARALLEL_ECDSA_SETTLED_REQUESTS, 2).
 
+%% How many requests may wait for an endpoint semaphore at once: more than
+%% the longest queue the semaphore had on a running node within a month. The
+%% semaphores of the chunk and sync record endpoints have queues of several
+%% hundred requests.
+-define(DEFAULT_SEMAPHORE_QUEUE_LIMIT, 128).
+-define(DEFAULT_LONG_SEMAPHORE_QUEUE_LIMIT, 1000).
+
 %% The number of parallel tx validation processes.
 -define(MAX_PARALLEL_POST_TX_REQUESTS, 20).
 %% The time in seconds to wait for the available tx validation process before dropping the
@@ -168,15 +175,56 @@
 %% The default time an HTTP request waits for an endpoint semaphore.
 -define(DEFAULT_HTTP_SEMAPHORE_TIMEOUT_MS, 30000).
 
-%% Per-chunk HTTP body read period passed to cowboy_req:read_body/2.
--define(DEFAULT_HTTP_READ_BODY_PERIOD_MS, 15000).
+%% Per-chunk HTTP body read period passed to cowboy_req:read_body/2. Cowboy
+%% hands over whatever arrived when the period ends, so it is also how often
+%% the body read rate is checked.
+-define(DEFAULT_HTTP_READ_BODY_PERIOD_MS, 1000).
 
 %% Total wall-clock limit for reading the complete request body.
 -define(DEFAULT_HTTP_MAX_BODY_READ_TIME_MS,
     ?DEFAULT_HTTP_HANDLER_TIMEOUT_MS - 2000).
 
+%% The time a client may take to send a request body before any of it counts.
+%% A request whose body has not started arriving by then is ended.
+-define(DEFAULT_HTTP_BODY_READ_GRACE_MS, 5000).
+
+%% Every byte received extends the body read deadline past the grace period at
+%% this rate, so a client has to sustain it on average. A node waits 20 s for
+%% a peer to take a block (POST /block2), and a block of 540 KiB has 5 s +
+%% 540 KiB / 32 KiB/s = 21.9 s here, so the sender gives up first. The total
+%% limit already demands about 290 KiB/s from a 15 MiB body, so the rate only
+%% shortens reads of bodies below 1.5 MiB (48 s * 32 KiB/s).
+-define(DEFAULT_HTTP_BODY_MIN_RATE_BYTES_PER_S, (32 * 1024)).
+
+%% The bytes of a request body without a declared length that the node
+%% reserves in the request body budget ahead of a read. A request holds at
+%% most two of them for bytes that have not arrived.
+-define(HTTP_BODY_READ_ALLOWANCE_BYTES, (256 * 1024)).
+
+%% The bytes of request bodies all requests in flight may hold together, when
+%% the option is not set, are a share of the memory the node does not expect
+%% to use otherwise, within these bounds. A complete body is copied once, so
+%% the memory peak is about twice as high. The lower bound holds 17 bodies of
+%% the largest size, more than the peers that send one block at once. See
+%% ar_http_body_budget.
+-define(HTTP_MIN_BODY_BYTES_IN_FLIGHT, (256 * 1024 * 1024)).
+-define(HTTP_MAX_BODY_BYTES_IN_FLIGHT, (2 * 1024 * 1024 * 1024)).
+
+%% The bytes of request bodies the requests of one unranked IP address may hold
+%% together, when the option is not set, are a share of what unranked peers
+%% may hold, within these bounds: one body of the largest size at the least,
+%% four 15 MiB transactions or 90 chunk uploads at the most.
+-define(HTTP_MIN_PEER_BODY_BYTES_IN_FLIGHT, (16 * 1024 * 1024)).
+-define(HTTP_MAX_PEER_BODY_BYTES_IN_FLIGHT, (64 * 1024 * 1024)).
+
 %% Default Cowboy HTTP/TCP options
--define(DEFAULT_COWBOY_HTTP_ACTIVE_N, 100).
+
+%% The count of socket messages a connection takes before the server asks the
+%% socket for more. They wait in the mailbox of the connection process, each
+%% up to 128 KiB, whether or not a request reads its body, so the count
+%% bounds what a connection holds outside the request body budget. 1 is the
+%% default of Cowboy.
+-define(DEFAULT_COWBOY_HTTP_ACTIVE_N, 1).
 -define(DEFAULT_COWBOY_HTTP_IDLE_TIMEOUT, 60_000).
 -define(DEFAULT_COWBOY_HTTP_INACTIVITY_TIMEOUT, 300_000).
 -define(DEFAULT_COWBOY_HTTP_LINGER_TIMEOUT, 1000).

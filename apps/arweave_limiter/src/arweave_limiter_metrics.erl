@@ -33,6 +33,11 @@ register() ->
                                  {help, "The number of reduce request by peer in total"},
                                  {labels, [limiter_id]}
                                 ]),
+    ok = prometheus_counter:new([{name, ar_limiter_body_timeout_charges_total},
+                                 {help, "The number of request body timeouts charged to "
+                                        "the leaky buckets of peers"},
+                                 {labels, [limiter_id]}
+                                ]),
     ok = prometheus_gauge:new([
                                {name, ar_limiter_peers},
                                {help, "The number of peers the limiter is monitoring currently"},
@@ -76,6 +81,7 @@ cleanup() ->
     prometheus_counter:deregister(ar_limiter_rejected_total),
     prometheus_counter:deregister(ar_limiter_requests_error),
     prometheus_counter:deregister(ar_limiter_reduce_requests_total),
+    prometheus_counter:deregister(ar_limiter_body_timeout_charges_total),
     prometheus_counter:deregister(ar_limiter_leaky_ticks),
     prometheus_counter:deregister(ar_limiter_leaky_tick_delete_peer_total),
     prometheus_counter:deregister(ar_limiter_cleanup_tick_expired_sliding_peers_deleted_total),

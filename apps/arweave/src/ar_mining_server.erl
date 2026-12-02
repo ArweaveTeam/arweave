@@ -10,7 +10,8 @@
          get_recall_bytes/5, get_recall_range/3,
          active_sessions/0, encode_sessions/1, add_pool_job/6,
          is_one_chunk_solution/1, fetch_poa_from_peers/2, log_prepare_solution_failure/5,
-         get_packing_difficulty/1, get_packing_type/1, set_cache_size/1]).
+         get_packing_difficulty/1, get_packing_type/1, set_cache_size/1,
+         cache_limit_bytes/0]).
 -export([pause/0, configure_worker/1]).
 
 -export([init/1, handle_cast/2, handle_call/3, handle_info/2, terminate/2]).
@@ -98,6 +99,11 @@ set_cache_size(_Value) ->
 %% that has just started.
 configure_worker(Worker) ->
     gen_server:cast(?MODULE, {configure_worker, Worker}).
+
+%% @doc Return the size limit of the mining chunk cache in bytes, 0 before
+%% the server sets one.
+cache_limit_bytes() ->
+    persistent_term:get({?MODULE, cache_limit_bytes}, 0).
 
 %% @doc Add a pool job to the mining queue.
 add_pool_job(SessionKey, StepNumber, Output, PartitionUpperBound, Seed, PartialDiff) ->
@@ -554,6 +560,9 @@ maybe_update_cache_limits(Limits, State) ->
         false -> ok
     end,
 
+    %% The limit changes with the number of mined partitions, a few times in
+    %% the life of a node.
+    persistent_term:put({?MODULE, cache_limit_bytes}, OverallCacheLimitBytes),
     State2 = reset_gc_timer(GarbageCollectionFrequency, State),
     State2#state{
       chunk_cache_limit = PartitionCacheLimitBytes,
