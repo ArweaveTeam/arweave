@@ -45,6 +45,10 @@ duplicate_chunk_admitted_before_first_write_stored_once_test_() ->
     {timeout, ?TEST_NODE_TIMEOUT,
         fun test_duplicate_chunk_admitted_before_first_write_stored_once/0}.
 
+mature_chunk_kept_on_reply_without_packing_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT,
+        fun test_mature_chunk_kept_on_reply_without_packing/0}.
+
 %% -------------------------------------------------------------------
 %% Helpers
 %% -------------------------------------------------------------------
@@ -521,6 +525,64 @@ test_duplicate_chunk_admitted_before_first_write_stored_once() ->
             ?assertMatch({ok, {{<<"200">>, _}, _, _, _, _}}, FirstReply)
         end,
         ?assertEqual(1, atomics:get(Writes, 1))
+    end).
+
+%% -------------------------------------------------------------------
+%% When the storage module replies that a matured offset is recorded
+%% without naming a packing, the chunk should stay in the disk pool and
+%% reach the module on a later scan.
+%% -------------------------------------------------------------------
+test_mature_chunk_kept_on_reply_without_packing() ->
+    Addr = ar_test_node:generate_address(main),
+    StorageModules = [{0, 10 * ?PARTITION_SIZE,
+        ar_test_node:storage_module_packing(Addr, 0)}],
+    #store_info{id = StoreID} = arweave_storage:store_info(hd(StorageModules)),
+    Wallet = ar_test_data_sync:setup_main_node(
+        #{ addr => Addr, [storage_modules] => StorageModules }),
+    #{ tx := TX, data_root := DataRoot, data_tree := DataTree, chunks := Chunks } =
+        ar_test_data_sync:make_fixed_data_tx(
+            Wallet,
+            [crypto:strong_rand_bytes(?DATA_CHUNK_SIZE)]
+        ),
+    ar_test_node:assert_post_tx_to_peer(main, TX),
+    post_chunk_proof(DataRoot, DataTree, Chunks),
+    ar_test_node:mine(main),
+    ?assertMatch({ok, _}, ar_test_await:node_height(main, 1)),
+    {ok, {AbsoluteEndOffset, _}} = ar_test_await:tx_offset_known(TX#tx.id),
+    Test = self(),
+    Replies = atomics:new(1, []),
+    Mocks = [
+        %% Reply true to the first lookup of the offset the disk pool makes
+        %% in the module.
+        {arweave_storage, is_recorded, fun(Offset, Packing, Record, ID) ->
+            IsFirst = Offset == AbsoluteEndOffset
+                andalso ID == StoreID
+                andalso Packing == any_packing
+                andalso self() == whereis(ar_disk_pool)
+                andalso atomics:add_get(Replies, 1, 1) == 1,
+            case IsFirst of
+                true ->
+                    Test ! reply_without_packing,
+                    true;
+                false ->
+                    meck:passthrough([Offset, Packing, Record, ID])
+            end
+        end}
+    ],
+    ar_test_node:run_with_mocked([main], Mocks, fun() ->
+        %% SEARCH_SPACE_UPPER_BOUND_DEPTH = 3. The transaction is in block 1
+        %% and matures at height 4.
+        lists:foreach(
+            fun(Height) ->
+                ar_test_node:mine(main),
+                ?assertMatch({ok, _}, ar_test_await:node_height(main, Height))
+            end,
+            [2, 3, 4]
+        ),
+        receive reply_without_packing -> ok end,
+        ?assertEqual(ok, ar_test_await:chunk_recorded(main, AbsoluteEndOffset,
+            #{store_id => StoreID})),
+        true = wait_until_disk_pool_size(0)
     end).
 
 post_tx_and_build_chunk_json() ->

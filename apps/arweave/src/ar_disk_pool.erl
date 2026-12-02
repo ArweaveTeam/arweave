@@ -960,12 +960,15 @@ process_mature_chunk(
                 end,
             {store_ids, StoreIDs3} ?=
                 case filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs2) of
-                    [] ->
+                    {[], true} ->
                         {next_offset, Iterator, CanRemoveFromDiskPool, ChunkArgs,
                             remove_recently_processed_offset(
                                 AbsoluteEndOffset, ChunkDataKey, DiskPool
                             )};
-                    FilteredStoreIDs ->
+                    {[], false} ->
+                        %% Keep the chunk and check the offset on the next scan.
+                        {next_offset, Iterator, false, ChunkArgs, DiskPool};
+                    {FilteredStoreIDs, _} ->
                         {store_ids, FilteredStoreIDs}
                 end,
             case
@@ -1072,7 +1075,11 @@ release_cache_refs(CacheRefs) ->
     lists:foreach(fun({_, CacheRef}) -> ar_chunk_cache:release(CacheRef) end,
         CacheRefs).
 
+%% @doc Return the stores where the offset is not recorded and whether every
+%% other store reported the packing of its record.
 filter_storage_modules_by_synced_offset(AbsoluteEndOffset, [StoreID | StoreIDs]) ->
+    {Unsynced, HasPackings} =
+        filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs),
     case arweave_storage:is_recorded(
         AbsoluteEndOffset,
         any_packing,
@@ -1080,13 +1087,15 @@ filter_storage_modules_by_synced_offset(AbsoluteEndOffset, [StoreID | StoreIDs])
         StoreID
     ) of
         false ->
-            [StoreID | filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs)];
+            {[StoreID | Unsynced], HasPackings};
+        {true, _Packing} ->
+            {Unsynced, HasPackings};
         _ ->
-            %% {true, Packing}, or true when the record is being updated.
-            filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs)
+            %% true, when the record is being updated.
+            {Unsynced, false}
     end;
 filter_storage_modules_by_synced_offset(_, []) ->
-    [].
+    {[], true}.
 
 delete_chunk(Iterator, Args, StoreID, DiskPool) ->
     {Offset, DiskPoolKey, Metadata, _} = Args,
