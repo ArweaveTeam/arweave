@@ -64,6 +64,7 @@ all() ->
      simple_leaky_happy_path,
      rate_limiter_rejected_due_concurrency,
      rejected_due_peer_concurrency,
+     concurrency_peaks,
      ranked_peer_reserve,
      trusted_peer_reserve,
      unset_peer_reserves_follow_concurrency_limit,
@@ -89,6 +90,7 @@ process_testcases() ->
      simple_leaky_happy_path,
      rate_limiter_rejected_due_concurrency,
      rejected_due_peer_concurrency,
+     concurrency_peaks,
      ranked_peer_reserve,
      trusted_peer_reserve,
      unset_peer_reserves_follow_concurrency_limit,
@@ -144,6 +146,16 @@ limiter_config(rejected_due_peer_concurrency) ->
       leaky_rate_limit => 10,
       concurrency_limit => 6,
       peer_concurrency_limit => 2,
+      sliding_window_limit => 0,
+      sliding_window_duration => 1000,
+      leaky_tick_ms => 100000};
+%% Room for the four calls of the test, so that nothing is rejected.
+limiter_config(concurrency_peaks) ->
+    #{id => ?TEST_LIMITER,
+      number_of_workers => 1,
+      tick_reduction => 1,
+      leaky_rate_limit => 10,
+      concurrency_limit => 6,
       sliding_window_limit => 0,
       sliding_window_duration => 1000,
       leaky_tick_ms => 100000};
@@ -703,6 +715,47 @@ rejected_due_peer_concurrency(_Config) ->
     ?assertMatch(#{concurrent_monitors := Monitors, peer_concurrency := PeerConcurrency}
                  when map_size(Monitors) == 0 andalso map_size(PeerConcurrency) == 0,
                  ?M:info(?TEST_LIMITER)),
+    ok.
+
+concurrency_peaks(_Config) ->
+    IP1 = {1,2,3,4},
+    IP2 = {1,2,3,5},
+
+    %% Three calls in flight: two of an unranked peer and one of a ranked one.
+    Caller1 = hold_call(IP1, unranked, fun(R) -> ?assertMatch({register, _, _}, R) end),
+    Caller2 = hold_call(IP1, unranked, fun(R) -> ?assertMatch({register, _, _}, R) end),
+    Caller3 = hold_call(IP2, ranked, fun(R) -> ?assertMatch({register, _, _}, R) end),
+    ?assertMatch(#{concurrency_peaks := #{worker := 3, peer := 2, unranked := 2}},
+                 ?M:info(?TEST_LIMITER)),
+
+    %% The peaks outlive the calls.
+    Caller1 ! done,
+    Caller2 ! done,
+    ok = ar_test_await:until(two_calls_ended, fun() ->
+        #{concurrent_monitors := Monitors} = ?M:info(?TEST_LIMITER),
+        map_size(Monitors) == 1
+    end),
+    ?assertMatch(#{concurrency_peaks := #{worker := 3, peer := 2, unranked := 2}},
+                 ?M:info(?TEST_LIMITER)),
+
+    %% A window is 60000 ms. In the second window the peaks of the first one
+    %% are still reported.
+    ?assert(?setTSMock(60000)),
+    ?assertMatch(#{concurrency_peaks := #{worker := 3, peer := 2, unranked := 2}},
+                 ?M:info(?TEST_LIMITER)),
+    %% In the third window they are gone. The ranked call is still in flight.
+    ?assert(?setTSMock(120000)),
+    ?assertMatch(#{concurrency_peaks := #{worker := 1, peer := 1, unranked := 0}},
+                 ?M:info(?TEST_LIMITER)),
+
+    %% A call registered three windows later starts from the calls in flight.
+    ?assert(?setTSMock(300000)),
+    Caller4 = hold_call(IP1, unranked, fun(R) -> ?assertMatch({register, _, _}, R) end),
+    ?assertMatch(#{concurrency_peaks := #{worker := 2, peer := 1, unranked := 1}},
+                 ?M:info(?TEST_LIMITER)),
+
+    Caller3 ! done,
+    Caller4 ! done,
     ok.
 
 ranked_peer_reserve(_Config) ->

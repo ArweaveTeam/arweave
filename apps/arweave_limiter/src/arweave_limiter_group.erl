@@ -50,6 +50,11 @@
 %% Calls that exceed it are treated as `{reject, error, _}'.
 -define(CALL_TIMEOUT, 1000).
 
+%% The length of a concurrency peak window. A worker reports the peaks of the
+%% current window and of the one before it, so that a collector reading them
+%% once a minute misses none.
+-define(CONCURRENCY_PEAK_WINDOW_MS, 60000).
+
 %%% API
 %% `LimiterRef' is the registered worker name (one of several per
 %% group when sharded); `GroupID' is the limiter group atom (e.g.
@@ -64,7 +69,8 @@ info(LimiterRef) ->
                 #{sliding_timestamps => #{},
                   leaky_tokens => #{},
                   concurrent_monitors => #{},
-                  peer_concurrency => #{}},
+                  peer_concurrency => #{},
+                  concurrency_peaks => no_concurrency()},
                 lists:seq(0, WorkersNum - 1)).
 
 register_or_reject_call(LimiterRef, Peer) ->
@@ -209,6 +215,9 @@ init([GroupID]) when is_atom(GroupID) ->
            unranked_concurrency => 0, %% Number of in-flight unranked calls
            %% Number of in-flight calls of peers that are not trusted
            untrusted_concurrency => 0,
+           %% {WindowStart, Current, Previous}: the highest concurrency
+           %% counts of the current window and of the one before it.
+           concurrency_peaks => {Now, no_concurrency(), no_concurrency()},
            leaky_tokens => #{}, %% Peer -> Leaky Bucket tokens
            sliding_window_duration => SlidingWindowDuration,
            sliding_window_limit => SlidingWindowLimit,
@@ -250,6 +259,9 @@ handle_call(reset_all, _From, State) ->
                        peer_concurrency => #{},
                        unranked_concurrency => 0,
                        untrusted_concurrency => 0,
+                       concurrency_peaks =>
+                           {arweave_limiter_time:ts_now(), no_concurrency(),
+                            no_concurrency()},
                        leaky_tokens => #{},
                        sliding_timestamps => #{}}};
 handle_call({register_or_reject, _Peer, _PeerClass}, {_FromPid, _},
@@ -327,7 +339,7 @@ handle_call({register_or_reject, Peer, PeerClass}, {FromPid, _},
                                     0, LbRemaining - 1,
                                     SlidingTimestampsForPeer0, Now, State),
                     State2 = register_concurrent(Peer, PeerClass, FromPid,
-                                                 State),
+                                                 Now, State),
                     {reply, {register, leaky, HeadersInfo},
                      State2#{leaky_tokens => NewLeakyTokens}}
             end;
@@ -339,7 +351,8 @@ handle_call({register_or_reject, Peer, PeerClass}, {FromPid, _},
                             SlidingRemaining, LbRemaining,
                             SlidingTimestampsForPeer1, Now, State),
 
-            State2 = register_concurrent(Peer, PeerClass, FromPid, State),
+            State2 = register_concurrent(Peer, PeerClass, FromPid, Now,
+                                         State),
             {reply, {register, sliding, HeadersInfo},
              State2#{sliding_timestamps => NewSlidingTimestamps}}
     end;
@@ -356,15 +369,19 @@ handle_call({reduce_for_peer, Peer}, _From, State =
 handle_call({reduce_for_peer, _Peer}, _From, State =
                 #{is_external_reduction_enabled := false}) ->
     {reply, disabled, State};
-handle_call(get_info, _From, State =
-                #{sliding_timestamps := SlidingTimestamps,
-                  leaky_tokens := LeakyTokens,
-                  concurrent_monitors := ConcurrentMonitors,
-                  peer_concurrency := PeerConcurrency}) ->
+handle_call(get_info, _From, State0) ->
+    State = #{sliding_timestamps := SlidingTimestamps,
+              leaky_tokens := LeakyTokens,
+              concurrent_monitors := ConcurrentMonitors,
+              peer_concurrency := PeerConcurrency,
+              concurrency_peaks := {_WindowStart, Current, Previous}} =
+        roll_concurrency_peaks(arweave_limiter_time:ts_now(), State0),
     {reply, #{sliding_timestamps => SlidingTimestamps,
               leaky_tokens => LeakyTokens,
               concurrent_monitors => ConcurrentMonitors,
-              peer_concurrency => PeerConcurrency}, State};
+              peer_concurrency => PeerConcurrency,
+              concurrency_peaks => max_concurrency(Current, Previous)},
+     State};
 handle_call(Request, From, State = #{id := ID}) ->
     ?LOG_WARNING([{event, unhandled_call}, {id, ID}, {module, ?MODULE},
                   {request, Request}, {from, From},
@@ -427,7 +444,10 @@ handle_info({tick, leaky_bucket_reduction},
       ar_limiter_leaky_tick_delete_peer_total, [ID], SizeBefore - maps:size(NewTokens)),
     {noreply, State#{leaky_tokens => NewTokens, next_leaky_tick_ts => NextLBTickTS}};
 handle_info({'DOWN', MonitorRef, process, _Pid, _Reason}, State) ->
-    {noreply, remove_concurrent(MonitorRef, State)};
+    %% The window is rolled before the call is removed, so that a call that
+    %% was in flight when a window started counts in its peaks.
+    State2 = roll_concurrency_peaks(arweave_limiter_time:ts_now(), State),
+    {noreply, remove_concurrent(MonitorRef, State2)};
 handle_info(Info, State = #{id := ID}) ->
     ?LOG_WARNING([{event, unhandled_info}, {id, ID}, {module, ?MODULE}, {info, Info}]),
     {noreply, State}.
@@ -521,20 +541,27 @@ fold_decrease_rate(ID, Key, Counter, Acc, TickReduction) ->
 %% that may not use the slots reserved for ranked peers, and the untrusted
 %% counter those of peers that may not use the slots reserved for trusted
 %% peers.
-register_concurrent(Peer, PeerClass, Pid,
-                    State = #{concurrent_monitors := ConcurrentMonitors,
-                              peer_concurrency := PeerConcurrency,
-                              unranked_concurrency := UnrankedConcurrency,
-                              untrusted_concurrency := UntrustedConcurrency}) ->
+register_concurrent(Peer, PeerClass, Pid, Now, State0) ->
+    State = #{concurrent_monitors := ConcurrentMonitors,
+              peer_concurrency := PeerConcurrency,
+              unranked_concurrency := UnrankedConcurrency,
+              untrusted_concurrency := UntrustedConcurrency,
+              concurrency_peaks := {WindowStart, Current, Previous}} =
+        roll_concurrency_peaks(Now, State0),
     MonitorRef = erlang:monitor(process, Pid),
-    State#{concurrent_monitors =>
-               ConcurrentMonitors#{MonitorRef => {Peer, PeerClass}},
-           peer_concurrency =>
-               PeerConcurrency#{Peer => maps:get(Peer, PeerConcurrency, 0) + 1},
-           unranked_concurrency =>
-               UnrankedConcurrency + unranked_increment(PeerClass),
+    ConcurrentMonitors2 = ConcurrentMonitors#{MonitorRef => {Peer, PeerClass}},
+    PeerCount = maps:get(Peer, PeerConcurrency, 0) + 1,
+    UnrankedConcurrency2 = UnrankedConcurrency + unranked_increment(PeerClass),
+    Counts = #{worker => map_size(ConcurrentMonitors2),
+               peer => PeerCount,
+               unranked => UnrankedConcurrency2},
+    State#{concurrent_monitors => ConcurrentMonitors2,
+           peer_concurrency => PeerConcurrency#{Peer => PeerCount},
+           unranked_concurrency => UnrankedConcurrency2,
            untrusted_concurrency =>
-               UntrustedConcurrency + untrusted_increment(PeerClass)}.
+               UntrustedConcurrency + untrusted_increment(PeerClass),
+           concurrency_peaks =>
+               {WindowStart, max_concurrency(Current, Counts), Previous}}.
 
 remove_concurrent(MonitorRef,
                   State = #{concurrent_monitors := ConcurrentMonitors,
@@ -559,6 +586,44 @@ remove_concurrent(MonitorRef,
                        UnrankedConcurrency - unranked_increment(PeerClass),
                    untrusted_concurrency =>
                        UntrustedConcurrency - untrusted_increment(PeerClass)}
+    end.
+
+%% Concurrency peaks. A set of concurrency counts holds the calls in flight
+%% on the worker, those of the peer with the most of them, and those of
+%% unranked peers. The worker keeps the highest counts of the current window
+%% and of the one before it.
+
+no_concurrency() ->
+    #{worker => 0, peer => 0, unranked => 0}.
+
+max_concurrency(Counts1, Counts2) ->
+    maps:merge_with(fun(_Scope, Count1, Count2) -> max(Count1, Count2) end,
+                    Counts1, Counts2).
+
+%% @doc Start a new peak window from the calls in flight when the current
+%% window is over.
+roll_concurrency_peaks(Now, State) ->
+    #{concurrent_monitors := ConcurrentMonitors,
+      peer_concurrency := PeerConcurrency,
+      unranked_concurrency := UnrankedConcurrency,
+      concurrency_peaks := {WindowStart, Current, _Previous}} = State,
+    case (Now - WindowStart) div ?CONCURRENCY_PEAK_WINDOW_MS of
+        Windows when Windows =< 0 ->
+            State;
+        Windows ->
+            Counts = #{worker => map_size(ConcurrentMonitors),
+                       peer => lists:max([0 | maps:values(PeerConcurrency)]),
+                       unranked => UnrankedConcurrency},
+            %% No call started or ended in a window that was skipped whole,
+            %% so the calls in flight now were its peaks.
+            Previous =
+                case Windows of
+                    1 -> Current;
+                    _ -> Counts
+                end,
+            State#{concurrency_peaks =>
+                       {WindowStart + Windows * ?CONCURRENCY_PEAK_WINDOW_MS,
+                        Counts, Previous}}
     end.
 
 unranked_increment(unranked) -> 1;
@@ -609,6 +674,7 @@ reason_to_list(_) ->
 
 merge_info_maps(LimiterRef, N, #{concurrent_monitors := AccMon,
                                  peer_concurrency := AccPeers,
+                                 concurrency_peaks := AccPeaks,
                                  leaky_tokens := AccTokens,
                                  sliding_timestamps := AccInfoTS} = AccIn) ->
     LimiterWorkerRef = arweave_limiter_util:worker_name(LimiterRef, N),
@@ -617,13 +683,16 @@ merge_info_maps(LimiterRef, N, #{concurrent_monitors := AccMon,
     try gen_server:call(LimiterWorkerRef, get_info) of
         #{concurrent_monitors := InfoMon,
           peer_concurrency := InfoPeers,
+          concurrency_peaks := InfoPeaks,
           leaky_tokens := InfoTokens,
           sliding_timestamps := InfoTS} ->
 
             %% The keys are either: process disjoint sets of monitor references,
             %% or disjoint sets of peers.
+            %% The peaks are those of the worker that had the most.
             #{concurrent_monitors => maps:merge(InfoMon, AccMon),
               peer_concurrency => maps:merge(InfoPeers, AccPeers),
+              concurrency_peaks => max_concurrency(InfoPeaks, AccPeaks),
               leaky_tokens => maps:merge(InfoTokens, AccTokens),
               sliding_timestamps => maps:merge(InfoTS, AccInfoTS)}
     catch E:R ->

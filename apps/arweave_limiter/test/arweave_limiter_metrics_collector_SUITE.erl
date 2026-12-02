@@ -94,14 +94,16 @@ empty_limiters_sanity_check(_Config) ->
     ?assertMatch(
        [{ar_limiter_tracked_items_total,gauge,
          "tracked requests, timestamps, leaky tokens",
-         _}], ?M:metrics()),
+         _},
+        {ar_limiter_concurrency_peak, gauge, _, _}], ?M:metrics()),
     ok.
 
 rate_limiter_happy_path_sanity_check(_Config) ->
     ?assertMatch(
        [{ar_limiter_tracked_items_total,gauge,
          "tracked requests, timestamps, leaky tokens",
-         _}], ?M:metrics()),
+         _},
+        {ar_limiter_concurrency_peak, gauge, _, _}], ?M:metrics()),
 
     Info = arweave_limiter_group:info(?GENERAL),
     ?assertMatch(
@@ -111,4 +113,14 @@ rate_limiter_happy_path_sanity_check(_Config) ->
         {[{limiter_id, ?GENERAL}, {item_type, sliding_window_timestamps}], 0},
         {[{limiter_id, ?GENERAL}, {item_type, sliding_window_peers}], 0}
        ], ?M:tracked_items([{?GENERAL, Info}])),
+    %% Every peer holds 150 calls. The 1000 peers are spread over 10 workers,
+    %% so the busiest worker holds at least a tenth of the 150000 calls. All
+    %% of them are calls of unranked peers.
+    ?assertMatch(
+       [
+        {[{limiter_id, ?GENERAL}, {scope, peer}], 150},
+        {[{limiter_id, ?GENERAL}, {scope, unranked}], Worker},
+        {[{limiter_id, ?GENERAL}, {scope, worker}], Worker}
+       ] when Worker >= 15000 andalso Worker =< 150000,
+       ?M:concurrency_peaks([{?GENERAL, Info}])),
     ok.
