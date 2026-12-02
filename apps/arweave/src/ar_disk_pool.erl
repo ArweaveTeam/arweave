@@ -509,7 +509,8 @@ chunk_offsets_synced(DataRootID, ChunkOffset, TXStartOffset) ->
         {{true, _}, _StoreID} ->
             Iterator = ar_data_roots:iterator(DataRootID, TXStartOffset, ?DEFAULT_MODULE),
             chunk_offsets_synced2(ChunkOffset, Iterator);
-        false ->
+        _ ->
+            %% false, or {true, StoreID} when the record is being updated.
             false
     end.
 
@@ -524,7 +525,7 @@ chunk_offsets_synced2(ChunkOffset, Iterator) ->
             ) of
                 {{true, _}, _StoreID} ->
                     chunk_offsets_synced2(ChunkOffset, Iterator2);
-                false ->
+                _ ->
                     false
             end;
         {error, _} ->
@@ -884,7 +885,8 @@ process_immature_chunk(Iterator, AbsoluteEndOffset, Args,
         {ar_data_sync, byte},
         StoreID
     ) of
-        {true, unpacked} ->
+        Reply when Reply /= false ->
+            %% {true, unpacked}, or true when the record is being updated.
             %% Set CanRemoveFromDiskPool to false because we have encountered an
             %% offset above the disk pool threshold => we need to keep the chunk
             %% in the disk pool for now and not pack and move to the offset-based
@@ -1077,10 +1079,11 @@ filter_storage_modules_by_synced_offset(AbsoluteEndOffset, [StoreID | StoreIDs])
         {ar_data_sync, byte},
         StoreID
     ) of
-        {true, _Packing} ->
-            filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs);
         false ->
-            [StoreID | filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs)]
+            [StoreID | filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs)];
+        _ ->
+            %% {true, Packing}, or true when the record is being updated.
+            filter_storage_modules_by_synced_offset(AbsoluteEndOffset, StoreIDs)
     end;
 filter_storage_modules_by_synced_offset(_, []) ->
     [].
