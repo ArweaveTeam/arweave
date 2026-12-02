@@ -93,6 +93,57 @@ released_semaphore_goes_to_waiting_process_test_() ->
             ar_semaphore:acquire(released_sem, ?DEFAULT_CALL_TIMEOUT))
     end).
 
+holders_and_refusals_are_reported_test_() ->
+    %% One process may hold the semaphore and one may wait for it.
+    with_semaphore_(reported_sem, 1, 1, fun() ->
+        TestPid = self(),
+        Holders = fun() ->
+            prometheus_gauge:value(semaphore_holders, [reported_sem])
+        end,
+        Refusals = fun(Reason) ->
+            prometheus_counter:value(semaphore_refusals_total,
+                [reported_sem, Reason])
+        end,
+        ?assertEqual(ok,
+            ar_semaphore:acquire(reported_sem, ?DEFAULT_CALL_TIMEOUT)),
+        ?assertEqual(1, Holders()),
+        %% A process that gives up after 50 ms.
+        spawn_link(fun() ->
+            TestPid ! {acquired, ar_semaphore:acquire(reported_sem, 50)}
+        end),
+        ?assertEqual({error, timeout},
+            receive {acquired, Result1} -> Result1 end),
+        ?assertEqual(1, Refusals(timeout)),
+        ok = ar_test_await:until(no_process_waits, fun() ->
+            prometheus_gauge:value(reported_sem) == 0
+        end),
+        %% A process that waits, and one that finds the queue full.
+        Waiter = spawn_link(fun() ->
+            ok = ar_semaphore:acquire(reported_sem, ?DEFAULT_CALL_TIMEOUT),
+            TestPid ! waiter_acquired,
+            receive stop -> ok end
+        end),
+        ok = ar_test_await:until(one_process_waits, fun() ->
+            prometheus_gauge:value(reported_sem) == 1
+        end),
+        spawn_link(fun() ->
+            TestPid ! {acquired, ar_semaphore:acquire(reported_sem,
+                ?DEFAULT_CALL_TIMEOUT)}
+        end),
+        ?assertEqual({error, queue_full},
+            receive {acquired, Result2} -> Result2 end),
+        ?assertEqual(1, Refusals(queue_full)),
+        ?assertEqual(1, Refusals(timeout)),
+        %% The waiting process takes the semaphore over and exits.
+        ?assertEqual(ok, ar_semaphore:release(reported_sem)),
+        receive waiter_acquired -> ok end,
+        ?assertEqual(1, Holders()),
+        Waiter ! stop,
+        ok = ar_test_await:until(no_process_holds, fun() ->
+            Holders() == 0
+        end)
+    end).
+
 timed_out_process_leaves_queue_test_() ->
     with_semaphore_(timed_out_process_sem, 1, 1, fun() ->
         TestPid = self(),

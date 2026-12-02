@@ -38,6 +38,18 @@ start_link(Name, InitCapacity, QueueLimit) ->
         {name, Name},
         {help, "The size of the corresponding semaphore queue."}
     ]),
+    prometheus_gauge:declare([
+        {name, semaphore_holders},
+        {labels, [semaphore]},
+        {help, "The number of processes that hold the semaphore."}
+    ]),
+    prometheus_counter:declare([
+        {name, semaphore_refusals_total},
+        {labels, [semaphore, reason]},
+        {help, "The number of processes that did not get the semaphore: "
+            "the wait timed out, the queue was full or the process was "
+            "waiting for it already."}
+    ]),
     gen_server:start_link({local, Name}, ?MODULE,
         [Name, InitCapacity, QueueLimit], []).
 
@@ -45,13 +57,22 @@ start_link(Name, InitCapacity, QueueLimit) ->
 %% Timeout. Return {error, queue_full} at once when as many processes
 %% wait as the semaphore allows.
 acquire(Name, Timeout) ->
-    try
-        gen_server:call(Name, acquire, Timeout)
-    catch
-        exit:{timeout, _} ->
-            gen_server:cast(Name, {cancel, self()}),
-            {error, timeout}
-    end.
+    Reply =
+        try
+            gen_server:call(Name, acquire, Timeout)
+        catch
+            exit:{timeout, _} ->
+                gen_server:cast(Name, {cancel, self()}),
+                {error, timeout}
+        end,
+    case Reply of
+        {error, Reason} ->
+            arweave_metrics:counter_inc(semaphore_refusals_total,
+                [Name, Reason], 1);
+        ok ->
+            ok
+    end,
+    Reply.
 
 %% @doc Give the semaphore back before the calling process exits.
 release(Name) ->
@@ -80,8 +101,8 @@ handle_call(acquire, {Pid, _Tag} = From, State) ->
             {reply, {error, process_already_waiting}, State};
         false when Capacity > 0 ->
             Holders2 = Holders#{ Pid => monitor(process, Pid) },
-            {reply, ok, State#state{ capacity = Capacity - 1,
-                    holders = Holders2 }};
+            {reply, ok, update_gauge(State#state{ capacity = Capacity - 1,
+                    holders = Holders2 })};
         false when map_size(Waiters) >= QueueLimit ->
             {reply, {error, queue_full}, State};
         false ->
@@ -115,7 +136,8 @@ remove(Pid, State) ->
     case {maps:take(Pid, Holders), maps:take(Pid, Waiters)} of
         {{MonitorRef, Holders2}, _} ->
             demonitor(MonitorRef, [flush]),
-            grant(State#state{ capacity = Capacity + 1, holders = Holders2 });
+            grant(update_gauge(State#state{ capacity = Capacity + 1,
+                    holders = Holders2 }));
         {error, {{MonitorRef, From}, Waiters2}} ->
             demonitor(MonitorRef, [flush]),
             update_gauge(State#state{ waiters = Waiters2,
@@ -140,6 +162,8 @@ grant(#state{ capacity = Capacity } = State) when Capacity > 0 ->
 grant(State) ->
     State.
 
-update_gauge(#state{ name = Name, waiters = Waiters } = State) ->
+update_gauge(State) ->
+    #state{ name = Name, holders = Holders, waiters = Waiters } = State,
     arweave_metrics:gauge_set(Name, map_size(Waiters)),
+    arweave_metrics:gauge_set(semaphore_holders, [Name], map_size(Holders)),
     State.
