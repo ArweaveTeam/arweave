@@ -1,10 +1,10 @@
 %%% @doc A counting semaphore. A process that finds it taken waits in the
 %%% order of arrival. The semaphore is released when the process that holds
-%%% it exits.
+%%% it releases it or exits.
 -module(ar_semaphore).
 -behaviour(gen_server).
 
--export([start_link/2, start_link/3, acquire/2, stop/1]).
+-export([start_link/2, start_link/3, acquire/2, release/1, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -include_lib("kernel/include/logger.hrl").
 
@@ -52,6 +52,10 @@ acquire(Name, Timeout) ->
             gen_server:cast(Name, {cancel, self()}),
             {error, timeout}
     end.
+
+%% @doc Give the semaphore back before the calling process exits.
+release(Name) ->
+    gen_server:cast(Name, {cancel, self()}).
 
 %% @doc Close the semaphore and stop the process registered under the
 %% given name.
@@ -102,8 +106,9 @@ terminate(Reason, _State) ->
 %%% Private functions.
 %%%===================================================================
 
-%% @doc Forget a process that exited or gave up waiting. A process that gave
-%% up may have been given the semaphore in the meantime.
+%% @doc Forget a process that exited, released the semaphore or gave up
+%% waiting. A process that gave up may have been given the semaphore in the
+%% meantime.
 remove(Pid, State) ->
     #state{ capacity = Capacity, holders = Holders, waiters = Waiters,
             queue = Queue } = State,

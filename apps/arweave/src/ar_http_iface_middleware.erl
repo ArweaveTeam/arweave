@@ -24,6 +24,11 @@
 %% a 503, so clients syncing from a saturated node see the overload and lower
 %% their concurrency instead of queueing deeper.
 -define(GET_CHUNK_SEMAPHORE_TIMEOUT, 5 * 1000).
+%% How long a request for a field or the data of a transaction waits for the
+%% transaction semaphore. A request that reads the data from the chunk storage
+%% waits for the transaction data semaphore after it, and the two waits
+%% together fit in the handler timeout.
+-define(GET_TX_FIELD_SEMAPHORE_TIMEOUT, 5 * 1000).
 
 -define(MAX_SERIALIZED_RECENT_HASH_LIST_DIFF, 2400). % 50 * 48.
 -define(MAX_SERIALIZED_MISSING_TX_INDICES, 125). % Every byte encodes 8 positions.
@@ -267,6 +272,13 @@ acquire_http_semaphore(Name, Timeout) ->
             {error, timeout}
     end.
 
+%% @doc Take the transaction data semaphore. The caller read the transaction
+%% under the transaction semaphore and gives that one back first, so that a
+%% request waiting for the data does not hold it.
+acquire_get_tx_data_semaphore() ->
+    ar_semaphore:release(get_tx),
+    acquire_http_semaphore(get_tx_data).
+
 timeout_response(Req) ->
     {503, #{}, jiffy:encode(#{ error => timeout }), Req}.
 
@@ -428,13 +440,23 @@ handle(<<"GET">>, [<<"tx">>, Hash, << "data.", _/binary >>], Req, _Pid) ->
                 {error, invalid} ->
                     {400, #{}, <<"Invalid hash.">>, Req};
                 {ok, ID} ->
-                    case read_public_tx(ID) of
-                        unavailable ->
-                            {404, #{ <<"content-type">> => <<"text/html; charset=utf-8">> }, sendfile("genesis_data/not_found.html"), Req};
-                        hidden ->
-                            {202, #{}, <<"Pending">>, Req};
-                        #tx{} = TX ->
-                            serve_tx_html_data(Req, TX)
+                    maybe
+                        ok ?= acquire_http_semaphore(get_tx,
+                                ?GET_TX_FIELD_SEMAPHORE_TIMEOUT),
+                        case read_public_tx(ID) of
+                            unavailable ->
+                                {404, #{ <<"content-type">> =>
+                                        <<"text/html; charset=utf-8">> },
+                                    sendfile("genesis_data/not_found.html"),
+                                    Req};
+                            hidden ->
+                                {202, #{}, <<"Pending">>, Req};
+                            #tx{} = TX ->
+                                serve_tx_html_data(Req, TX)
+                        end
+                    else
+                        {error, timeout} ->
+                            timeout_response(Req)
                     end
             end
     end;
@@ -1366,7 +1388,13 @@ handle(<<"GET">>, [<<"tx">>, Hash, Field], Req, _Pid) ->
             {error, invalid} ->
                 {reply, {400, #{}, <<"Invalid hash.">>, Req}};
             {ok, ID} ->
-                {read_public_tx(ID), ID}
+                case acquire_http_semaphore(get_tx,
+                        ?GET_TX_FIELD_SEMAPHORE_TIMEOUT) of
+                    ok ->
+                        {read_public_tx(ID), ID};
+                    {error, timeout} ->
+                        {reply, timeout_response(Req)}
+                end
         end,
     case ReadTX of
         {unavailable, TXID} ->
@@ -1793,7 +1821,7 @@ serve_tx_data(Req, #tx{ format = 2, id = ID, data_size = DataSize } = TX) ->
             {200, #{}, sendfile(DataFilename), Req};
         false ->
             maybe
-                ok ?= acquire_http_semaphore(get_tx_data),
+                ok ?= acquire_get_tx_data_semaphore(),
                 case ar_data_sync:get_tx_data(ID) of
                     {ok, Data} ->
                         {200, #{}, arweave_lib_util:encode(Data), Req};
@@ -1832,7 +1860,7 @@ serve_format_2_html_data(Req, ContentType, TX) ->
             {200, #{ <<"content-type">> => ContentType }, Data, Req};
         {error, enoent} ->
             maybe
-                ok ?= acquire_http_semaphore(get_tx_data),
+                ok ?= acquire_get_tx_data_semaphore(),
                 case ar_data_sync:get_tx_data(TX#tx.id) of
                     {ok, Data} ->
                         {200, #{ <<"content-type">> => ContentType }, Data, Req};

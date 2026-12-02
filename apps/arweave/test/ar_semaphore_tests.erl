@@ -72,6 +72,27 @@ queue_limit_test_() ->
         ?assertEqual({error, queue_full}, Reply)
     end).
 
+released_semaphore_goes_to_waiting_process_test_() ->
+    with_semaphore_(released_sem, 1, fun() ->
+        TestPid = self(),
+        ?assertEqual(ok,
+            ar_semaphore:acquire(released_sem, ?DEFAULT_CALL_TIMEOUT)),
+        spawn_link(fun() ->
+            TestPid ! {acquired, ar_semaphore:acquire(released_sem,
+                ?DEFAULT_CALL_TIMEOUT)}
+        end),
+        ok = ar_test_await:until(one_process_waits, fun() ->
+            prometheus_gauge:value(released_sem) == 1
+        end),
+        ?assertEqual(ok, ar_semaphore:release(released_sem)),
+        Reply = receive {acquired, Result} -> Result end,
+        ?assertEqual(ok, Reply),
+        %% The other process exits and this one, which holds the semaphore no
+        %% longer, takes it again.
+        ?assertEqual(ok,
+            ar_semaphore:acquire(released_sem, ?DEFAULT_CALL_TIMEOUT))
+    end).
+
 timed_out_process_leaves_queue_test_() ->
     with_semaphore_(timed_out_process_sem, 1, 1, fun() ->
         TestPid = self(),
